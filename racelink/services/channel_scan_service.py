@@ -10,6 +10,10 @@ matched against the local repository; known devices have their
 where they are), unknown devices land in a "found" list with their
 channel so the operator can decide whether to bind them.
 
+A scan of all channels also covers the frequencies earlier versions
+offered (``RETIRED_CHANNELS``): a node that was switched off when its
+network moved is still there, and nothing else would find it.
+
 Sequence per channel:
 
   1. Volatile-switch the gateway to the channel's RF config
@@ -29,7 +33,7 @@ without needing a reboot.
 
 The service is driven via the existing TaskManager so the WebUI
 sees per-channel progress; a typical 5-channel scan with 2 s dwell
-is ~15 s wall-clock.
+is ~15 s wall-clock, and the three retired EU868 frequencies add ~9 s.
 """
 
 from __future__ import annotations
@@ -38,7 +42,11 @@ import logging
 import time
 from typing import Iterable, Optional
 
-from ..domain.rf_channels import channel_rf_config, list_channels
+from ..domain.rf_channels import (
+    channel_rf_config,
+    list_channels,
+    list_retired_channels,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -90,8 +98,10 @@ class ChannelScanService:
         """Scan ``channel_ids`` on the gateway identified by
         ``gateway_id`` (its ``ident_mac``).
 
-        ``channel_ids=None`` scans every channel in ``region``. The
-        return shape is::
+        ``channel_ids=None`` scans every channel in ``region`` and then
+        the retired ones. A row for a retired channel has ``channel_id``
+        ``None`` and its frequency as ``channel_name``; it is not in
+        ``channels_scanned``. The return shape is::
 
             {
                 "ok": bool,
@@ -102,6 +112,7 @@ class ChannelScanService:
                     {
                         "channel_id": 1,
                         "channel_name": "Default",
+                        "retired": False,
                         "rf_config": {...},
                         "responders": ["AABB..."],
                         "known": [{"mac": ..., "name": ..., "network_id": ...}],
@@ -169,6 +180,18 @@ class ChannelScanService:
                 f"requested={list(wanted_ids)} available={sorted(by_id.keys())}"
             )
             return result
+        # (channel id, name, radio settings, retired) per step.
+        steps = [
+            (int(ch["id"]), str(ch.get("name") or ""),
+             channel_rf_config(region, int(ch["id"])) or {}, False)
+            for ch in channels
+        ]
+        if channel_ids is None:
+            steps += [
+                (None, f"{ch['freq_hz'] / 1e6:.3f} MHz",
+                 {k: v for k, v in ch.items() if k != "name"}, True)
+                for ch in list_retired_channels(region)
+            ]
 
         # ---- Snapshot the gateway's current RF config -----------------
         # We restore via volatile-switch at the end so the operator's
@@ -187,20 +210,19 @@ class ChannelScanService:
         known_by_mac: dict[str, dict] = {}
         unknown_by_mac: dict[str, dict] = {}
 
-        total = len(channels)
+        total = len(steps)
         try:
-            for idx, ch in enumerate(channels):
-                ch_id = int(ch["id"])
-                ch_name = str(ch.get("name") or "")
-                ch_cfg = channel_rf_config(region, ch_id) or {}
+            for idx, (ch_id, ch_name, ch_cfg, retired) in enumerate(steps):
                 self._emit_progress(
                     progress_cb, stage="switch",
                     index=idx, total=total, channel_id=ch_id, name=ch_name,
                 )
-                result["channels_scanned"].append(ch_id)
+                if ch_id is not None:
+                    result["channels_scanned"].append(ch_id)
                 ch_row: dict = {
                     "channel_id": ch_id,
                     "channel_name": ch_name,
+                    "retired": retired,
                     "rf_config": dict(ch_cfg),
                     "responders": [],
                     "known": [],
@@ -224,7 +246,7 @@ class ChannelScanService:
 
                 self._emit_progress(
                     progress_cb, stage="dwell",
-                    index=idx, total=total, channel_id=ch_id,
+                    index=idx, total=total, channel_id=ch_id, name=ch_name,
                     dwell_s=float(identify_dwell_s),
                 )
                 # Use the existing discovery helper — it builds a
@@ -242,7 +264,7 @@ class ChannelScanService:
                 except Exception:
                     logger.exception(
                         "ChannelScanService: discover_devices raised on "
-                        "ch%d (%s)", ch_id, ch_name,
+                        "ch%s (%s)", ch_id, ch_name,
                     )
                     disc = {"responders": set()}
                 responders_raw = disc.get("responders") or set()

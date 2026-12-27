@@ -20,7 +20,7 @@ import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 
 import { apiGet } from '@/api/client'
-import type { Channel, NetworkSummary } from '@/api/types'
+import type { Channel, NetworkSummary, RetiredChannel } from '@/api/types'
 
 interface NetworksResponse {
   ok?: boolean
@@ -31,6 +31,7 @@ interface NetworksResponse {
 interface ChannelsResponse {
   ok?: boolean
   regions?: Record<string, Channel[]>
+  retired?: Record<string, RetiredChannel[]>
 }
 
 /**
@@ -80,6 +81,10 @@ export const useNetworksStore = defineStore('networks', () => {
   const networks = ref<NetworkSummary[]>([])
   const defaultNetworkId = ref<string | null>(null)
   const channelsByRegion = ref<Record<string, Channel[]>>({})
+  /** Channels that are no longer offered. Not a choice for a network; the
+   *  channel scan covers them and the Pair Assistant can fetch devices
+   *  that still sit on one. */
+  const retiredByRegion = ref<Record<string, RetiredChannel[]>>({})
 
   /** Operator-chosen network filter. `null` = "All Networks" (no
    *  filter applied — every device is visible). Drives the
@@ -137,6 +142,7 @@ export const useNetworksStore = defineStore('networks', () => {
     if (Object.keys(channelsByRegion.value).length > 0) return
     const res = (await apiGet('/api/channels')) as ChannelsResponse
     channelsByRegion.value = res?.regions ?? {}
+    retiredByRegion.value = res?.retired ?? {}
   }
 
   function setNetworkFilter(networkId: string | null): void {
@@ -148,6 +154,7 @@ export const useNetworksStore = defineStore('networks', () => {
     networks,
     defaultNetworkId,
     channelsByRegion,
+    retiredByRegion,
     selectedNetworkId,
     // getters
     byId,

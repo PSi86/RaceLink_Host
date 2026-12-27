@@ -10,6 +10,11 @@ Pins the channel-table invariants:
   4. Frequencies fall in the 800-1000 MHz plausible band.
   5. The lookup helpers (``get_channel`` / ``channel_rf_config``)
      return defensive copies + strip operator-visible metadata.
+  6. Every EU868 channel fits into one sub-band that allows at least
+     1 % duty cycle without listen-before-talk.
+  7. Channels that are no longer offered stay recognisable, and a
+     network's channel number is dropped when it stops matching the
+     network's radio settings.
 
 The table is shipped as code constants — these tests catch
 table-edit mistakes before they ship.
@@ -23,11 +28,17 @@ from racelink.domain import rf_channels
 from racelink.domain.rf_channels import (
     MAX_CHANNELS_PER_REGION,
     REGION_CHANNELS,
+    RETIRED_CHANNELS,
     channel_rf_config,
     get_channel,
+    identify_channel,
+    is_retired_channel,
     list_channels,
     list_regions,
+    list_retired_channels,
+    refresh_channel_id,
 )
+from racelink.domain.models import RL_Network
 
 
 class TableInvariantsTests(unittest.TestCase):
@@ -85,6 +96,112 @@ class TableInvariantsTests(unittest.TestCase):
                         f"{region} ch{a['id']} ↔ ch{b['id']} "
                         f"share SyncWord but are only {gap} Hz apart",
                     )
+
+
+# Sub-bands of 863-870 MHz that a device without listen-before-talk may
+# use for at least 1 % of the time: (low, high) in Hz. The gaps between
+# them (868.6-868.7, 869.2-869.4, 869.65-869.7) are alarm bands, and
+# 868.7-869.2 allows 0.1 % only.
+_EU_SUB_BANDS_1_PERCENT = (
+    (865_000_000, 868_000_000),
+    (868_000_000, 868_600_000),
+    (869_400_000, 869_650_000),  # 10 %
+    (869_700_000, 870_000_000),
+)
+
+
+def _fits_a_sub_band(channel) -> bool:
+    half = int(channel["bw_khz_x10"]) * 100 // 2
+    low, high = channel["freq_hz"] - half, channel["freq_hz"] + half
+    return any(a <= low and high <= b for a, b in _EU_SUB_BANDS_1_PERCENT)
+
+
+class EuSubBandTests(unittest.TestCase):
+
+    def test_every_eu_channel_fits_into_one_sub_band(self):
+        for ch in REGION_CHANNELS["EU868"]:
+            with self.subTest(channel=ch["id"], freq_hz=ch["freq_hz"]):
+                self.assertTrue(_fits_a_sub_band(ch))
+
+    def test_the_retired_channels_are_the_ones_that_did_not(self):
+        self.assertEqual(
+            [ch["freq_hz"] for ch in RETIRED_CHANNELS["EU868"]],
+            [868_700_000, 869_200_000, 869_700_000],
+        )
+        for ch in RETIRED_CHANNELS["EU868"]:
+            with self.subTest(freq_hz=ch["freq_hz"]):
+                self.assertFalse(_fits_a_sub_band(ch))
+
+
+class RetiredChannelTests(unittest.TestCase):
+
+    def setUp(self):
+        self.retired = {ch["freq_hz"]: {k: v for k, v in ch.items() if k != "name"}
+                        for ch in list_retired_channels("EU868")}
+
+    def test_retired_channels_are_not_offered(self):
+        offered = {ch["freq_hz"] for ch in list_channels("EU868")}
+        self.assertFalse(offered & set(self.retired))
+
+    def test_retired_channels_carry_no_number(self):
+        # The number now names another frequency.
+        for ch in list_retired_channels("EU868"):
+            self.assertNotIn("id", ch)
+
+    def test_list_retired_channels_returns_copies(self):
+        list_retired_channels("EU868")[0]["freq_hz"] = 1
+        self.assertNotEqual(RETIRED_CHANNELS["EU868"][0]["freq_hz"], 1)
+
+    def test_region_without_retired_channels(self):
+        self.assertEqual(list_retired_channels("US915"), [])
+        self.assertEqual(list_retired_channels("ZZ999"), [])
+
+    def test_is_retired_channel(self):
+        for cfg in self.retired.values():
+            self.assertTrue(is_retired_channel("EU868", cfg))
+        self.assertFalse(is_retired_channel("EU868", channel_rf_config("EU868", 3)))
+        self.assertFalse(is_retired_channel("US915", self.retired[868_700_000]))
+        self.assertFalse(is_retired_channel("EU868", None))
+
+    def test_identify_channel(self):
+        self.assertEqual(identify_channel("EU868", channel_rf_config("EU868", 4)), 4)
+        self.assertIsNone(identify_channel("EU868", self.retired[869_200_000]))
+        self.assertIsNone(identify_channel("EU868", None))
+        self.assertIsNone(identify_channel("EU868", {"freq_hz": 867_700_000}))
+        # Same frequency, other spreading factor: a different setup.
+        self.assertIsNone(
+            identify_channel("EU868", dict(channel_rf_config("EU868", 1), sf=9)))
+
+
+class RefreshChannelIdTests(unittest.TestCase):
+
+    def test_number_of_a_retired_channel_is_dropped_and_the_frequency_kept(self):
+        for number, freq in ((3, 868_700_000), (4, 869_200_000), (5, 869_700_000)):
+            with self.subTest(channel=number):
+                cfg = dict(channel_rf_config("EU868", 1), freq_hz=freq)
+                net = RL_Network(name="Track A", channel_id=number, rf_config=cfg)
+                self.assertTrue(refresh_channel_id(net))
+                self.assertIsNone(net.channel_id)
+                self.assertEqual(net.rf_config, cfg)
+
+    def test_matching_number_stays(self):
+        for number in (1, 2, 3, 4, 5):
+            net = RL_Network(channel_id=number, rf_config=channel_rf_config("EU868", number))
+            self.assertFalse(refresh_channel_id(net))
+            self.assertEqual(net.channel_id, number)
+
+    def test_number_follows_the_frequency_to_another_channel(self):
+        net = RL_Network(channel_id=1, rf_config=channel_rf_config("EU868", 2))
+        self.assertTrue(refresh_channel_id(net))
+        self.assertEqual(net.channel_id, 2)
+
+    def test_network_without_number_or_radio_settings_is_left_alone(self):
+        custom = RL_Network(channel_id=None, rf_config=channel_rf_config("EU868", 2))
+        self.assertFalse(refresh_channel_id(custom))
+        self.assertIsNone(custom.channel_id)
+        fresh = RL_Network(channel_id=2, rf_config=None)
+        self.assertFalse(refresh_channel_id(fresh))
+        self.assertEqual(fresh.channel_id, 2)
 
 
 class LookupHelperTests(unittest.TestCase):

@@ -690,6 +690,7 @@ class GatewayBindService:
         park two networks on one channel — the same hole
         ``create_network`` had.
         """
+        from ..domain.rf_channels import refresh_channel_id
         from ..domain.rf_policy import format_occupants, occupants_of
 
         if not isinstance(rec.rf_config_actual, dict):
@@ -707,6 +708,7 @@ class GatewayBindService:
                 f"channel instead."
             )
         network.rf_config = dict(rec.rf_config_actual)
+        refresh_channel_id(network)
         rec.rf_config_expected = dict(rec.rf_config_actual)
         rec.state = BindState.BOUND
         rec.conflict_fields = []

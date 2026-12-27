@@ -12,6 +12,7 @@ Pins:
   5. Validation paths: unknown gateway_id, unknown region, empty
      channel intersection, gateway that refuses to report its
      current RF config.
+  6. A full scan also covers the frequencies earlier versions offered.
 """
 
 from __future__ import annotations
@@ -19,7 +20,11 @@ from __future__ import annotations
 import unittest
 
 from racelink.domain.models import RL_Device, RL_Network
-from racelink.domain.rf_channels import REGION_CHANNELS, channel_rf_config
+from racelink.domain.rf_channels import (
+    REGION_CHANNELS,
+    channel_rf_config,
+    list_retired_channels,
+)
 from racelink.services.channel_scan_service import ChannelScanService
 
 
@@ -225,7 +230,8 @@ class HappyPathTests(unittest.TestCase):
             {d1.addr, d2.addr},
         )
         self.assertEqual(res["all_unknown"], [])
-        self.assertEqual(res["summary"]["channels"], 5)
+        # The five channels and the three retired frequencies.
+        self.assertEqual(res["summary"]["channels"], 8)
         self.assertEqual(res["summary"]["responders_total"], 2)
         self.assertEqual(res["summary"]["known_count"], 2)
         self.assertEqual(res["summary"]["unknown_count"], 0)
@@ -267,6 +273,48 @@ class HappyPathTests(unittest.TestCase):
         # Channel-info preserved on each unknown entry.
         ch_ids = {e["channel_id"] for e in res["all_unknown"]}
         self.assertEqual(ch_ids, {3})
+
+
+class RetiredChannelScanTests(unittest.TestCase):
+
+    def test_device_on_a_retired_frequency_is_found(self):
+        left_behind = _device("AABBCC111111")
+        _ctrl, _gw, disc, svc, _t = _make_service(
+            devices=[left_behind],
+            responders_per_freq={868_700_000: [left_behind.addr, "DEADBEEF1111"]},
+        )
+        with _no_sleep():
+            res = svc.scan_region("GW-A", "EU868")
+
+        # Offered channels first, then the retired ones.
+        self.assertEqual(
+            [c["freq"] for c in disc.calls],
+            [ch["freq_hz"] for ch in REGION_CHANNELS["EU868"]]
+            + [868_700_000, 869_200_000, 869_700_000],
+        )
+        self.assertEqual(res["channels_scanned"], [1, 2, 3, 4, 5])
+        retired = [row for row in res["channels_result"] if row["retired"]]
+        self.assertEqual([row["channel_id"] for row in retired], [None, None, None])
+        self.assertEqual(retired[0]["channel_name"], "868.700 MHz")
+        self.assertEqual([r["mac"] for r in retired[0]["known"]], [left_behind.addr])
+        self.assertEqual(retired[0]["unknown"], [{"mac": "DEADBEEF1111"}])
+        # The next migration must know where the device really is.
+        self.assertEqual(left_behind.last_known_rf_config["freq_hz"], 868_700_000)
+        self.assertEqual(res["all_unknown"][0]["channel_name"], "868.700 MHz")
+
+    def test_a_chosen_subset_leaves_the_retired_frequencies_out(self):
+        _ctrl, _gw, disc, svc, _t = _make_service(devices=[])
+        with _no_sleep():
+            res = svc.scan_region("GW-A", "EU868", channel_ids=[1, 2, 3, 4, 5])
+        self.assertEqual(len(disc.calls), 5)
+        self.assertFalse(any(row["retired"] for row in res["channels_result"]))
+
+    def test_region_without_retired_channels(self):
+        _ctrl, _gw, disc, svc, _t = _make_service(devices=[])
+        self.assertEqual(list_retired_channels("US915"), [])
+        with _no_sleep():
+            svc.scan_region("GW-A", "US915")
+        self.assertEqual(len(disc.calls), 5)
 
 
 class ChannelFilterTests(unittest.TestCase):

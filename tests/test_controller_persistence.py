@@ -8,6 +8,8 @@ from typing import Any
 
 from racelink.controller import RaceLink_Host
 from racelink.domain import RL_Device, RL_DeviceGroup, state_scope
+from racelink.domain.models import RL_Network
+from racelink.domain.rf_channels import channel_rf_config
 from racelink.state.persistence import CURRENT_SCHEMA_VERSION
 
 
@@ -184,6 +186,31 @@ class ControllerPersistenceTests(unittest.TestCase):
         self.assertIsNotNone(combined)
         payload = json.loads(combined)
         self.assertEqual(payload["devices"][0]["name"], "OldRepr")
+
+    def test_network_on_a_retired_channel_keeps_its_frequency(self):
+        # Channel 3 used to be 868.7 MHz. The stored settings decide, not
+        # the number: they are what the gateway and its nodes run on.
+        old = {"freq_hz": 868_700_000, "bw_khz_x10": 1250, "sf": 7, "cr_den": 5,
+               "sync_word": 0x12, "tx_power_dbm": 14, "preamble": 8}
+        db = FakeDb()
+        host = _make_host(db)
+        host.network_repository.replace_all([
+            RL_Network(id="net-old", name="Old", channel_id=3, rf_config=old),
+            RL_Network(id="net-default", name="Default", channel_id=1,
+                       rf_config=channel_rf_config("EU868", 1)),
+            RL_Network(id="net-eth", name="LAN", kind="ethernet",
+                       eth_config={"node_port": 5078}),
+        ])
+        host.save_to_db({})
+
+        restarted = _make_host(db)
+        restarted.load_from_db()
+
+        nets = {n.id: n for n in restarted.network_repository.list()}
+        self.assertIsNone(nets["net-old"].channel_id)
+        self.assertEqual(nets["net-old"].rf_config, old)
+        self.assertEqual(nets["net-default"].channel_id, 1)
+        self.assertIsNone(nets["net-eth"].channel_id)
 
     def test_save_to_db_forwards_scopes_to_persistence_callback(self):
         db = FakeDb()

@@ -307,6 +307,24 @@ class CaseBKnownGatewayConflictTests(unittest.TestCase):
         # SSE: the conflict event then a fresh bound event.
         self.assertEqual(broadcasts[-1][0], GatewayBindService.EVENT_BOUND)
 
+    def test_accept_gateway_updates_the_channel_number(self):
+        # The number has to name the frequency the network now runs on.
+        for actual, number in ((dict(_HOST_CFG, freq_hz=868_200_000), 2),
+                               (_GATEWAY_CFG_DIVERGE, None)):
+            with self.subTest(freq_hz=actual["freq_hz"]):
+                ctrl, _gw, svc, _broadcasts, _persists = _make_service(
+                    gw=_FakeGatewayService(configs={"GW-A": actual}),
+                )
+                net = RL_Network(name="Track A", gateway_mac="GW-A",
+                                 channel_id=1, rf_config=dict(_HOST_CFG))
+                ctrl.network_repository.append(net)
+                t = _FakeTransport("GW-A", network_id=net.id)
+                ctrl._transports.append(t)
+                rec = svc.evaluate(t)
+                svc.resolve("GW-A", "accept_gateway", {"token": rec.token})
+                self.assertEqual(net.rf_config, actual)
+                self.assertEqual(net.channel_id, number)
+
     def test_resolve_accept_host_starts_migration_task(self):
         tasks = _FakeTaskManager()
         migration = _FakeRfMigrationService()

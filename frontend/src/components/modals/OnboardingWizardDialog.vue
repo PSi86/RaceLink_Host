@@ -35,13 +35,16 @@ import { Button } from '@/components/ui/button'
 import { apiGet, apiPost } from '@/api/client'
 import { useToast } from '@/composables/useToast'
 import { useNetworksStore } from '@/stores/networks'
-import type { Channel, RfConfig } from '@/api/types'
+import type { Channel, RetiredChannel, RfConfig } from '@/api/types'
 
 type CaseKey = 'A' | 'B' | 'C' | 'D'
 
 interface ChannelPick {
   region: string
-  channelId: number | null
+  /** A channel number, or ``retiredKey()`` of a channel that is no longer
+   *  offered. The latter exists only for the devices' OLD settings: it is
+   *  where a device may have been left, never where one should go. */
+  channelId: number | string | null
 }
 
 const props = defineProps<{ open: boolean }>()
@@ -68,9 +71,23 @@ const RF_FIELDS = [
   'tx_power_dbm', 'preamble',
 ] as const
 
+function retiredForRegion(region: string): RetiredChannel[] {
+  return networks.retiredByRegion[region] ?? []
+}
+
+function retiredKey(ch: RetiredChannel): string {
+  return `retired:${ch.freq_hz}`
+}
+
+function pickedChannel(pick: ChannelPick): Channel | RetiredChannel | null {
+  if (typeof pick.channelId === 'string') {
+    return retiredForRegion(pick.region).find((ch) => retiredKey(ch) === pick.channelId) ?? null
+  }
+  return networks.findChannel(pick.region, pick.channelId)
+}
+
 function rfConfigFromChannel(pick: ChannelPick): RfConfig | null {
-  if (pick.channelId == null) return null
-  const ch = networks.findChannel(pick.region, pick.channelId)
+  const ch = pickedChannel(pick)
   if (!ch) return null
   // Strip the channel meta fields; the API expects the bare RfConfig.
   const out: Partial<RfConfig> = {}
@@ -247,14 +264,15 @@ const canSubmitC = computed(() => devicePick.value.channelId != null)
 
 function formatPickSummary(pick: ChannelPick): string {
   if (pick.channelId == null) return '— no channel selected —'
-  const ch = networks.findChannel(pick.region, pick.channelId)
+  const ch = pickedChannel(pick)
   if (!ch) return '— unknown channel —'
-  return [
-    `${ch.name}`,
+  const settings = [
     `${(ch.freq_hz / 1_000_000).toFixed(3)} MHz`,
     `SF${ch.sf}`,
     `BW${ch.bw_khz_x10 / 10}`,
-  ].join(' · ')
+  ]
+  // The name of a retired channel now belongs to another frequency.
+  return (typeof pick.channelId === 'string' ? settings : [ch.name, ...settings]).join(' · ')
 }
 </script>
 
@@ -373,6 +391,18 @@ function formatPickSummary(pick: ChannelPick): string {
                 >
                   {{ ch.name }} ({{ (ch.freq_hz / 1_000_000).toFixed(3) }} MHz · SF{{ ch.sf }} · BW{{ ch.bw_khz_x10 / 10 }})
                 </option>
+                <optgroup
+                  v-if="retiredForRegion(oldPick.region).length"
+                  label="Used by earlier versions"
+                >
+                  <option
+                    v-for="ch in retiredForRegion(oldPick.region)"
+                    :key="retiredKey(ch)"
+                    :value="retiredKey(ch)"
+                  >
+                    {{ (ch.freq_hz / 1_000_000).toFixed(3) }} MHz · SF{{ ch.sf }} · BW{{ ch.bw_khz_x10 / 10 }}
+                  </option>
+                </optgroup>
               </select>
             </label>
           </div>

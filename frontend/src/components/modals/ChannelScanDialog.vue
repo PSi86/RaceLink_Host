@@ -17,6 +17,10 @@
  *   3. Result — per-channel responder table with the device
  *      name when known, or the bare MAC when not.
  *
+ * While every channel is ticked, the host also searches the frequencies
+ * earlier versions offered, and the result names them only if a device
+ * answered there.
+ *
  * The dialog is opened via the ``channelScanRequest`` signal on
  * useUiBus (typically from the AppHeader's wrench-menu or, in
  * Stage 4 Block 3, from the Network Manager / Status Bar).
@@ -62,15 +66,17 @@ const dwellSeconds = ref<number>(2)
 const finalResult = ref<ChannelScanResult | null>(null)
 
 interface ChannelScanRow {
-  channel_id: number
+  /** ``null`` for a frequency that is no longer offered. */
+  channel_id: number | null
   channel_name: string
+  retired?: boolean
   rf_config: Record<string, number>
   responders: string[]
   known: Array<{
     mac: string
     name: string
     network_id: string | null
-    channel_id: number
+    channel_id: number | null
     channel_name: string
   }>
   unknown: Array<{ mac: string }>
@@ -87,10 +93,10 @@ interface ChannelScanResult {
     mac: string
     name: string
     network_id: string | null
-    channel_id: number
+    channel_id: number | null
     channel_name: string
   }>
-  all_unknown: Array<{ mac: string; channel_id: number; channel_name: string }>
+  all_unknown: Array<{ mac: string; channel_id: number | null; channel_name: string }>
   summary: {
     channels: number
     responders_total: number
@@ -108,6 +114,36 @@ const gatewayOptions = computed(() =>
 
 const channelsForRegion = computed(() =>
   networks.channelsByRegion[selectedRegion.value] ?? [],
+)
+
+const allChannelsSelected = computed(
+  () =>
+    channelsForRegion.value.length > 0
+    && channelsForRegion.value.every((c) => selectedChannels.value.has(c.id)),
+)
+
+const sweepSteps = computed(
+  () =>
+    selectedChannels.value.size
+    + (allChannelsSelected.value
+      ? (networks.retiredByRegion[selectedRegion.value] ?? []).length
+      : 0),
+)
+
+function isQuietRetired(row: ChannelScanRow): boolean {
+  return !!row.retired && row.responders.length === 0 && !row.error
+}
+
+const resultRows = computed(
+  () => (finalResult.value?.channels_result ?? []).filter((r) => !isQuietRetired(r)),
+)
+
+const quietRetired = computed(
+  () =>
+    (finalResult.value?.channels_result ?? [])
+      .filter(isQuietRetired)
+      .map((r) => r.channel_name)
+      .join(', '),
 )
 
 const isRunning = computed(
@@ -196,13 +232,18 @@ async function startScan() {
   submitting.value = true
   finalResult.value = null
   try {
+    const body: Record<string, unknown> = {
+      region: selectedRegion.value,
+      identify_dwell_s: Number(dwellSeconds.value) || 2,
+    }
+    // Without a list the host scans everything, including the
+    // frequencies that are no longer offered.
+    if (!allChannelsSelected.value) {
+      body.channel_ids = Array.from(selectedChannels.value).sort((a, b) => a - b)
+    }
     const r = (await apiPost(
       `/api/gateways/${encodeURIComponent(selectedIdent.value)}/channel-scan`,
-      {
-        region: selectedRegion.value,
-        channel_ids: Array.from(selectedChannels.value).sort((a, b) => a - b),
-        identify_dwell_s: Number(dwellSeconds.value) || 2,
-      },
+      body,
     )) as { ok?: boolean; error?: string }
     if (!r?.ok) {
       toast.error(`Could not start scan: ${r?.error || 'unknown'}`)
@@ -256,12 +297,16 @@ function close() {
           </thead>
           <tbody>
             <tr
-              v-for="row in finalResult.channels_result"
-              :key="row.channel_id"
+              v-for="row in resultRows"
+              :key="row.channel_name"
               class="border-t border-border/50"
             >
               <td class="py-1.5 align-top font-mono">
-                {{ row.channel_id }} · {{ row.channel_name }}
+                <template v-if="row.retired">
+                  {{ row.channel_name }}
+                  <div class="font-sans text-amber-300">no longer offered</div>
+                </template>
+                <template v-else>{{ row.channel_id }} · {{ row.channel_name }}</template>
               </td>
               <td class="py-1.5 align-top">
                 <div v-if="row.responders.length === 0" class="text-muted-foreground">
@@ -270,14 +315,14 @@ function close() {
                 <ul v-else class="m-0 list-none p-0">
                   <li
                     v-for="(rk, idx) in row.known"
-                    :key="`k-${row.channel_id}-${idx}`"
+                    :key="`k-${row.channel_name}-${idx}`"
                   >
                     <span class="font-medium">{{ rk.name || rk.mac }}</span>
                     <span class="ml-1 font-mono text-muted-foreground">{{ rk.mac }}</span>
                   </li>
                   <li
                     v-for="(ru, idx) in row.unknown"
-                    :key="`u-${row.channel_id}-${idx}`"
+                    :key="`u-${row.channel_name}-${idx}`"
                   >
                     <span class="font-mono">{{ ru.mac }}</span>
                     <span class="ml-1 text-xs text-amber-400">(unknown)</span>
@@ -292,6 +337,10 @@ function close() {
             </tr>
           </tbody>
         </table>
+        <p v-if="quietRetired" class="mt-2 text-xs text-muted-foreground">
+          Also searched, nobody answered: {{ quietRetired }} (used by earlier
+          versions).
+        </p>
       </div>
 
       <!-- ===== Running view ===== -->
@@ -305,6 +354,9 @@ function close() {
               · Channel
               <span class="font-mono">{{ progressMeta.channel_id }}</span>
               <span v-if="progressMeta.name"> ({{ progressMeta.name }})</span>
+            </template>
+            <template v-else-if="progressMeta.name">
+              · <span class="font-mono">{{ progressMeta.name }}</span>
             </template>
             <template v-if="typeof progressMeta.index === 'number' && typeof progressMeta.total === 'number'">
               · {{ progressMeta.index }} / {{ progressMeta.total }}
@@ -385,7 +437,7 @@ function close() {
 
           <div class="text-xs text-muted-foreground">
             The gateway is volatile-switched onto each channel; NVS stays
-            on whatever it was before the scan. A ~{{ Math.round((channelsForRegion.length || 1) * ((Number(dwellSeconds) || 2) + 0.8)) }} s
+            on whatever it was before the scan. A ~{{ Math.round((sweepSteps || 1) * ((Number(dwellSeconds) || 2) + 0.8)) }} s
             sweep is expected.
           </div>
         </template>

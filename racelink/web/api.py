@@ -508,7 +508,11 @@ def register_api_routes(bp, ctx):
         Each row carries the persisted metadata (id, name,
         gateway_mac, region, channel_id, rf_config) plus the live
         :class:`MasterState` snapshot for the same network id.
+        ``retired_channel`` is true while the network runs on a channel
+        that is no longer offered.
         """
+        from ..domain.rf_channels import is_retired_channel
+
         rl = ctx.rl_instance
         net_repo = getattr(rl, "network_repository", None)
         bind_service = getattr(rl, "gateway_bind_service", None)
@@ -549,6 +553,10 @@ def register_api_routes(bp, ctx):
                     "region": getattr(net, "region", None),
                     "channel_id": getattr(net, "channel_id", None),
                     "rf_config": getattr(net, "rf_config", None),
+                    "retired_channel": is_retired_channel(
+                        str(getattr(net, "region", None) or "EU868"),
+                        getattr(net, "rf_config", None),
+                    ),
                     "eth_config": getattr(net, "eth_config", None),
                     "created_ts": getattr(net, "created_ts", None),
                     "live": live_by_id.get(nid),
@@ -859,8 +867,15 @@ def register_api_routes(bp, ctx):
         commits, using the same rule the create/update paths enforce,
         so a channel offered as free can never be rejected on save.
         This part is per-request: it depends on live network state.
+
+        ``retired`` has the same shape per region (without ``id`` and
+        ``occupied_by``) and lists the channels that are no longer
+        offered. They are not a choice for a network; the Pair Assistant
+        needs them to fetch nodes that still sit on one.
         """
-        from ..domain.rf_channels import REGION_CHANNELS, channel_rf_config
+        from ..domain.rf_channels import (
+            REGION_CHANNELS, channel_rf_config, list_retired_channels,
+        )
         from ..domain.rf_policy import occupants_of
 
         rl = ctx.rl_instance
@@ -883,7 +898,11 @@ def register_api_routes(bp, ctx):
                 ]
                 rows.append(row)
             out[region] = rows
-        return jsonify({"ok": True, "regions": out})
+        return jsonify({
+            "ok": True,
+            "regions": out,
+            "retired": {region: list_retired_channels(region) for region in out},
+        })
 
     @bp.route("/api/gateways", methods=["GET"])
     def api_gateways_list():
@@ -1308,6 +1327,8 @@ def register_api_routes(bp, ctx):
         gateway and report who answers per channel.
 
         Body: ``{region: str, channel_ids?: [int], identify_dwell_s?: float}``.
+        Without ``channel_ids`` the scan covers every channel of the
+        region and the frequencies earlier versions offered.
         Returns ``{ok, task}`` immediately; live per-channel
         progress streams on the existing SSE ``task`` channel. The
         task result carries the per-channel responders + the

@@ -32,6 +32,10 @@ The table is intentionally short: at most 5 channels per region
 accidentally picks two near-neighbours" foot-guns; the migration
 engine and channel scan are designed around a small, enumerable
 set.
+
+Channels that earlier versions offered live on in
+:data:`RETIRED_CHANNELS`. They are not selectable; the list only lets
+the host recognise a network or a node that still runs on one.
 """
 
 from __future__ import annotations
@@ -55,11 +59,13 @@ _DEFAULT_SYNC_WORD = 0x12
 # format ``P_RfConfig`` fields plus the operator-visible ``id`` /
 # ``name`` indirection.
 REGION_CHANNELS: dict[str, list[dict]] = {
-    # EU868: ISM band split across several sub-bands with different
-    # duty-cycle ceilings. We pick five widely-separated 125-kHz
-    # 7-spreading-factor anchors that span the most-used sub-bands
-    # so the operator has visible spread without requiring SyncWord
-    # juggling for collision avoidance.
+    # EU868: a set of sub-bands with different duty-cycle ceilings and
+    # alarm bands in between (CEPT ERC 70-03 Annex 1, EN 300 220). Every
+    # channel lies completely inside one sub-band that allows at least
+    # 1 % without listen-before-talk: 865-868 MHz (1, 3, 4),
+    # 868.0-868.6 MHz (2) and 869.4-869.65 MHz (5, which allows 10 %).
+    # 866.6 and 867.2 MHz sit between the four RFID reader channels
+    # (865.7 / 866.3 / 866.9 / 867.5 MHz).
     "EU868": [
         {
             "id": 1, "name": "Default",
@@ -75,19 +81,19 @@ REGION_CHANNELS: dict[str, list[dict]] = {
         },
         {
             "id": 3, "name": "Alt-2",
-            "freq_hz": 868_700_000, "bw_khz_x10": 1250, "sf": 7,
+            "freq_hz": 866_600_000, "bw_khz_x10": 1250, "sf": 7,
             "cr_den": 5, "sync_word": _DEFAULT_SYNC_WORD,
             "tx_power_dbm": 14, "preamble": 8,
         },
         {
             "id": 4, "name": "Alt-3",
-            "freq_hz": 869_200_000, "bw_khz_x10": 1250, "sf": 7,
+            "freq_hz": 867_200_000, "bw_khz_x10": 1250, "sf": 7,
             "cr_den": 5, "sync_word": _DEFAULT_SYNC_WORD,
             "tx_power_dbm": 14, "preamble": 8,
         },
         {
             "id": 5, "name": "High",
-            "freq_hz": 869_700_000, "bw_khz_x10": 1250, "sf": 7,
+            "freq_hz": 869_525_000, "bw_khz_x10": 1250, "sf": 7,
             "cr_den": 5, "sync_word": _DEFAULT_SYNC_WORD,
             "tx_power_dbm": 14, "preamble": 8,
         },
@@ -128,6 +134,45 @@ REGION_CHANNELS: dict[str, list[dict]] = {
         },
     ],
 }
+
+# Channels earlier versions offered. They do not fit into one sub-band:
+# 868.7 MHz straddles an alarm band and the 0.1 % band above it,
+# 869.2 MHz the 0.1 % band and the alarm band above that, 869.7 MHz an
+# alarm band and the 1 % band above it. ``name`` is what the channel was
+# called; the number is left out because it names another frequency now.
+#
+# Nothing here is selectable. The list serves the note on a network that
+# still runs on one, the channel scan, and moving nodes away from one, and
+# can be deleted in a later major release: such a network then simply
+# shows as a custom frequency.
+RETIRED_CHANNELS: dict[str, list[dict]] = {
+    "EU868": [
+        {
+            "name": "Alt-2",
+            "freq_hz": 868_700_000, "bw_khz_x10": 1250, "sf": 7,
+            "cr_den": 5, "sync_word": _DEFAULT_SYNC_WORD,
+            "tx_power_dbm": 14, "preamble": 8,
+        },
+        {
+            "name": "Alt-3",
+            "freq_hz": 869_200_000, "bw_khz_x10": 1250, "sf": 7,
+            "cr_den": 5, "sync_word": _DEFAULT_SYNC_WORD,
+            "tx_power_dbm": 14, "preamble": 8,
+        },
+        {
+            "name": "High",
+            "freq_hz": 869_700_000, "bw_khz_x10": 1250, "sf": 7,
+            "cr_den": 5, "sync_word": _DEFAULT_SYNC_WORD,
+            "tx_power_dbm": 14, "preamble": 8,
+        },
+    ],
+}
+
+# The wire-format ``P_RfConfig`` fields of a channel entry.
+_RF_FIELDS = (
+    "freq_hz", "bw_khz_x10", "sf", "cr_den",
+    "sync_word", "tx_power_dbm", "preamble",
+)
 
 # Hard cap from the Stage-3 plan. Adding a sixth channel to any
 # region requires re-validating the separation invariant and
@@ -177,15 +222,64 @@ def channel_rf_config(region: str, channel_id: int) -> Optional[dict]:
     ch = get_channel(region, channel_id)
     if ch is None:
         return None
-    return {
-        "freq_hz": int(ch["freq_hz"]),
-        "bw_khz_x10": int(ch["bw_khz_x10"]),
-        "sf": int(ch["sf"]),
-        "cr_den": int(ch["cr_den"]),
-        "sync_word": int(ch["sync_word"]),
-        "tx_power_dbm": int(ch["tx_power_dbm"]),
-        "preamble": int(ch["preamble"]),
-    }
+    return {field: int(ch[field]) for field in _RF_FIELDS}
+
+
+def list_retired_channels(region: str) -> list[dict]:
+    """Channels of ``region`` that earlier versions offered (copies,
+    without an ``id``). See :data:`RETIRED_CHANNELS`."""
+    return [dict(ch) for ch in RETIRED_CHANNELS.get(str(region), [])]
+
+
+def _same_setup(channel: dict, rf_config) -> bool:
+    """True if ``rf_config`` is exactly this channel. Every field counts:
+    two setups may share a frequency and still not hear each other."""
+    if not isinstance(rf_config, dict):
+        return False
+    try:
+        return all(int(channel[f]) == int(rf_config[f]) for f in _RF_FIELDS)
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
+def identify_channel(region: str, rf_config) -> Optional[int]:
+    """Which channel of ``region`` these radio settings are, or ``None``
+    for settings outside the table."""
+    for ch in REGION_CHANNELS.get(str(region), []):
+        if _same_setup(ch, rf_config):
+            return int(ch["id"])
+    return None
+
+
+def is_retired_channel(region: str, rf_config) -> bool:
+    """True if these radio settings are a channel that is no longer
+    offered."""
+    return any(_same_setup(ch, rf_config)
+               for ch in RETIRED_CHANNELS.get(str(region), []))
+
+
+def refresh_channel_id(network) -> bool:
+    """Make a network's channel number agree with its radio settings.
+
+    The settings are what the gateway and its nodes run on; the number is
+    a label. When the table changes, or the network takes over other
+    settings, a kept number would name the wrong frequency, and saving the
+    network with it would move the network there. The number therefore
+    follows the settings, or is dropped when they are not in the table.
+
+    A network without a number (custom) or without settings (no gateway
+    yet) is left alone. Returns True if the number changed.
+    """
+    number = getattr(network, "channel_id", None)
+    rf_config = getattr(network, "rf_config", None)
+    if number is None or not isinstance(rf_config, dict):
+        return False
+    region = str(getattr(network, "region", None) or "EU868")
+    actual = identify_channel(region, rf_config)
+    if actual == int(number):
+        return False
+    network.channel_id = actual
+    return True
 
 
 # ---- Module-level self-check ------------------------------------------

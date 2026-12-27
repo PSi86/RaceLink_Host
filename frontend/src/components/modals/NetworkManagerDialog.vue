@@ -34,6 +34,7 @@ import {
 import { Button } from '@/components/ui/button'
 import NetworkKindIcon from '@/components/NetworkKindIcon.vue'
 import { apiDelete, apiGet, apiPost, apiPut } from '@/api/client'
+import { channelNumber, networkUpdateBody } from '@/lib/networkUpdate'
 import { useConfirm } from '@/composables/useConfirm'
 import { useGatewaysStore } from '@/stores/gateways'
 import { useNetworksStore } from '@/stores/networks'
@@ -94,12 +95,7 @@ function syncDraftFromSelected() {
   }
   draftName.value = net.name
   draftRegion.value = net.region || 'EU868'
-  draftChannelId.value =
-    typeof net.channel_id === 'number'
-      ? net.channel_id
-      : net.channel_id != null
-        ? Number(net.channel_id)
-        : null
+  draftChannelId.value = channelNumber(net)
 }
 
 const selectedNetwork = computed<NetworkSummary | null>(
@@ -156,6 +152,11 @@ const showRfDiff = computed(() => {
     && rec.conflict_fields.length > 0
 })
 
+const retiredFrequency = computed(() => {
+  const hz = Number(selectedNetwork.value?.rf_config?.freq_hz ?? 0)
+  return `${(hz / 1_000_000).toFixed(3)} MHz`
+})
+
 function formatRfSummary(cfg: RfConfig | null): string {
   if (!cfg) return '—'
   return [
@@ -181,14 +182,7 @@ const hasUnsavedChanges = computed(() => {
   // channel), so the name diff is the whole story.
   if (isEthernet.value) return false
   if ((net.region || '') !== draftRegion.value) return true
-  const currentChannel =
-    typeof net.channel_id === 'number'
-      ? net.channel_id
-      : net.channel_id != null
-        ? Number(net.channel_id)
-        : null
-  if (currentChannel !== draftChannelId.value) return true
-  return false
+  return channelNumber(net) !== draftChannelId.value
 })
 
 const RF_FIELDS = [
@@ -237,21 +231,14 @@ async function onSave() {
 
   submitting.value = true
   try {
-    const body: Record<string, unknown> = {
-      name: targetName,
-      region: draftRegion.value,
-    }
     // Channel choice rewrites the persisted rf_config server-side
     // via the channel-table lookup. ``null`` keeps the current
     // rf_config (no channel-driven override).
-    if (draftChannelId.value != null) {
-      body.channel_id = draftChannelId.value
-    } else {
-      // Explicit null lets the operator clear a channel-binding
-      // without dropping the underlying rf_config (no-op on the
-      // server's commit step).
-      body.channel_id = null
-    }
+    const body = networkUpdateBody(selectedNetwork.value, {
+      name: targetName,
+      region: draftRegion.value,
+      channelId: draftChannelId.value,
+    })
     const res = (await apiPut(
       `/api/networks/${encodeURIComponent(targetId)}`,
       body,
@@ -831,6 +818,20 @@ function close() {
               class="mt-1 text-muted-foreground"
             >
               (Keeping current rf_config — pick a channel to overwrite.)
+            </div>
+          </div>
+
+          <div
+            v-if="selectedNetwork.retired_channel"
+            class="rounded-md border border-amber-700/40 bg-amber-950/40 p-2 text-xs text-amber-200"
+          >
+            <div class="font-semibold">
+              {{ retiredFrequency }} is no longer offered
+            </div>
+            <div class="mt-1">
+              It does not lie completely inside one EU sub-band. The network
+              keeps working. To move it, pick another channel above, save, and
+              confirm the migration while all its devices are switched on.
             </div>
           </div>
 

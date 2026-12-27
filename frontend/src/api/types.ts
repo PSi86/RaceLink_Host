@@ -222,6 +222,12 @@ export interface Channel extends RfConfig {
   occupied_by?: Array<{ id: string; name: string }>
 }
 
+/** A channel earlier versions offered (`rf_channels.RETIRED_CHANNELS`).
+ *  It has no number any more and is never a choice for a network. */
+export interface RetiredChannel extends RfConfig {
+  name: string
+}
+
 /** Stage 4 Block 2: gateway-bind state machine snapshot (one entry
  *  per attached gateway, keyed by ``ident_mac``). Emitted by
  *  ``GET /api/gateways`` and via the SSE ``gateway_bound`` /
@@ -284,6 +290,8 @@ export interface NetworkSummary {
   region: string | null
   channel_id: number | string | null
   rf_config: Record<string, unknown> | null
+  /** True while the network runs on a channel that is no longer offered. */
+  retired_channel?: boolean
   /** IP transport settings for `kind === 'ethernet'` networks (node/host UDP
    *  ports, bind/broadcast host, discovery mode); `null` for RF networks. */
   eth_config?: Record<string, unknown> | null

@@ -307,6 +307,19 @@ class FourPhaseFlowTests(unittest.TestCase):
         # Persistence ran at least once (for the rf_config and verified updates).
         self.assertTrue(ctrl.persisted_calls)
 
+    def test_migration_updates_the_channel_number(self):
+        # The number has to name the frequency the network now runs on;
+        # settings outside the table have no number.
+        for target, number in ((dict(_OLD_CFG, freq_hz=868_200_000), 2),
+                               (_NEW_CFG, None)):
+            with self.subTest(freq_hz=target["freq_hz"]):
+                _ctrl, _gw, _disc, _bind, svc, net = _make_service(devices=[])
+                net.channel_id = 1
+                with _no_sleep():
+                    svc.migrate_network_to("net-a", target)
+                self.assertEqual(net.rf_config, target)
+                self.assertEqual(net.channel_id, number)
+
     def test_stranded_devices_dont_get_last_known_updated(self):
         devs = [
             _device("AABBCC111111", network_id="net-a"),
