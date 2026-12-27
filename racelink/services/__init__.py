@@ -19,6 +19,7 @@ from .startblock_service import StartblockService, build_startblock_payload_v1
 from .status_service import StatusService
 from .stream_service import StreamService
 from .sync_service import SyncService
+from .track_effects_service import TrackEffectsService
 
 
 def create_host_wifi_service():
@@ -53,5 +54,6 @@ __all__ = [
     "StatusService",
     "StreamService",
     "SyncService",
+    "TrackEffectsService",
     "build_startblock_payload_v1",
 ]

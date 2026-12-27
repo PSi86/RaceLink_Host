@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import struct
 
+from .. import racelink_proto_auto as LP
+
 
 def build_get_devices_body(group_id=0, flags=0) -> bytes:
     return struct.pack("<BB", int(group_id) & 0xFF, int(flags) & 0xFF)
@@ -38,6 +40,42 @@ def build_indicate_body(indicator_type: int, duration_sec: int) -> bytes:
         "<BB",
         int(indicator_type) & 0xFF,
         int(duration_sec) & 0xFF,
+    )
+
+
+def build_seat_colors_body(table: int, first: int, colors) -> bytes:
+    """Serialize an OPC_SEAT_COLORS body (6..21 B): part of the pilots' colour table.
+
+    Matches ``P_SeatColorsHead`` in ``racelink_proto.h``: { table, first,
+    count }, then R, G, B per colour. ``colors`` are ``0xRRGGBB`` integers for
+    the seats ``first``, ``first + 1``, ...
+    """
+    colors = [int(c) for c in colors]
+    if not 0 <= int(table) <= 0x0F:
+        raise ValueError(f"table number {table} does not fit into 4 bits")
+    if not 1 <= len(colors) <= LP.SEAT_COLORS_PER_PACKET:
+        raise ValueError(f"{len(colors)} colours do not fit into one packet")
+    if int(first) < 0 or int(first) + len(colors) > LP.TRACK_FX_MAX_SEATS:
+        raise ValueError(f"seats {first}..{int(first) + len(colors) - 1} do not exist")
+    head = struct.pack("<BBB", int(table), int(first), len(colors))
+    return head + b"".join((c & 0xFFFFFF).to_bytes(3, "big") for c in colors)
+
+
+def build_track_fx_body(seat: int, table: int, tag: int, from_group: int, to_group: int,
+                        style: int, level: int, duration_ms: int) -> bytes:
+    """Serialize a fixed-length OPC_TRACK_FX body (7 B), ``P_TrackFx`` in ``racelink_proto.h``.
+
+    The duration travels in steps of 50 ms, up to 12.75 s.
+    """
+    return struct.pack(
+        "<BBBBBBB",
+        (int(seat) & 0x0F) | ((int(table) & 0x0F) << 4),
+        int(tag) & 0xFF,
+        int(from_group) & 0xFF,
+        int(to_group) & 0xFF,
+        int(style) & 0xFF,
+        int(level) & 0xFF,
+        max(1, min(255, round(int(duration_ms) / 50))),
     )
 
 

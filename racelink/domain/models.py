@@ -186,6 +186,7 @@ class RL_DeviceGroup:
         static_group: int = 0,
         dev_type: int = 0,
         network_id: Optional[str] = None,
+        lap_pct: Optional[float] = None,
     ):
         self.name: str = name
         self.static_group: int = static_group
@@ -196,6 +197,11 @@ class RL_DeviceGroup:
         # migration backfills this from the singleton default
         # network so every persisted group carries a stable id.
         self.network_id: Optional[str] = str(network_id) if network_id else None
+        # Where the group stands on the lap, in percent (0 = start/finish), or
+        # ``None``. Kept on the group, not under its id, so it follows the
+        # group when the operator reorders the list. See
+        # :func:`racelink.domain.track.lap_positions`.
+        self.lap_pct: Optional[float] = float(lap_pct) if lap_pct is not None else None
 
 
 #: The network *kinds* RaceLink understands. ``"rf"`` is the historical

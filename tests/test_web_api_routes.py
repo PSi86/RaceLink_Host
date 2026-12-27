@@ -121,6 +121,37 @@ class WebApiRouteTests(unittest.TestCase):
         self.assertTrue(options["ok"])
         self.assertEqual(options["presets"], [{"value": "01", "label": "Red"}])
 
+    def test_lap_positions_are_set_cleared_and_listed(self):
+        request = sys.modules["flask"].request
+        post = self.bp.routes[("/api/groups/lap-positions", ("POST",))]
+        saved = []
+        self.ctx.rl_instance.save_to_db = lambda _args, scopes: saved.append(scopes)
+        self.ctx.sse.broadcast = lambda *_args: None
+
+        request.get_json = lambda silent=True: {"positions": {"0": 0, "1": 62.5}}
+        self.assertEqual(post(), {"ok": True})
+        self.assertEqual([g.lap_pct for g in self.ctx.groups()], [0.0, 62.5, None])
+        rows = {r["id"]: r["lap_pct"] for r in self._route("/api/groups")()["groups"]}
+        self.assertEqual(rows[1], 62.5)
+
+        request.get_json = lambda silent=True: {"positions": {"1": None}}
+        self.assertEqual(post(), {"ok": True})
+        self.assertEqual([g.lap_pct for g in self.ctx.groups()], [0.0, None, None])
+        self.assertEqual(len(saved), 2)
+
+    def test_invalid_lap_positions_change_nothing(self):
+        request = sys.modules["flask"].request
+        post = self.bp.routes[("/api/groups/lap-positions", ("POST",))]
+        for body in ({}, {"positions": []}, {"positions": {"0": 10, "1": 100}},
+                     {"positions": {"0": 10, "1": -1}}, {"positions": {"0": 10, "1": "x"}},
+                     {"positions": {"0": 10, "1": float("nan")}},
+                     {"positions": {"0": 10, "2": 20}},  # static group
+                     {"positions": {"0": 10, "9": 20}}):
+            request.get_json = lambda silent=True, body=body: body
+            payload, status = post()
+            self.assertEqual((payload["ok"], status), (False, 400), body)
+            self.assertEqual([g.lap_pct for g in self.ctx.groups()], [None, None, None], body)
+
     def test_groups_route_carries_caps_in_group_for_C5_filtering(self):
         """C5 contract: every row in /api/groups must include
         ``caps_in_group`` so the scene editor can filter target

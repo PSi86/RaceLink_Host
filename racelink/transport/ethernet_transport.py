@@ -50,6 +50,8 @@ from ..protocol.packets import (
     build_preset_body,
     build_set_group_body,
     build_indicate_body,
+    build_seat_colors_body,
+    build_track_fx_body,
     build_control_body,
     build_config_body,
     build_get_config_body,
@@ -403,6 +405,19 @@ class EthernetTransport:
         """OPC_OFFSET (variable-length 2..7 B body). See build_offset_body for modes."""
         body = build_offset_body(group_id=group_id, mode=mode, **mode_params)
         return self._send_m2n(LP.make_type(LP.DIR_M2N, LP.OPC_OFFSET), recv3, body)
+
+    def send_seat_colors(self, *, table: int, first: int, colors) -> SendOutcome:
+        """Broadcast part of the pilots' colour table (OPC_SEAT_COLORS)."""
+        body = build_seat_colors_body(table=table, first=first, colors=colors)
+        return self._send_m2n(LP.make_type(LP.DIR_M2N, LP.OPC_SEAT_COLORS), b"\xFF\xFF\xFF", body)
+
+    def send_track_fx(self, *, seat: int, table: int, tag: int, from_group: int, to_group: int,
+                      style: int, level: int, duration_ms: int) -> SendOutcome:
+        """Broadcast a soft overlay in a pilot's colour on a range of groups (OPC_TRACK_FX)."""
+        body = build_track_fx_body(seat=seat, table=table, tag=tag, from_group=from_group,
+                                   to_group=to_group, style=style, level=level,
+                                   duration_ms=duration_ms)
+        return self._send_m2n(LP.make_type(LP.DIR_M2N, LP.OPC_TRACK_FX), b"\xFF\xFF\xFF", body)
 
     def send_stream(self, recv3: bytes, payload: bytes) -> SendOutcome:
         """Send a logical stream payload as OPC_STREAM datagrams.

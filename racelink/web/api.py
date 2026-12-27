@@ -464,6 +464,7 @@ def register_api_routes(bp, ctx):
                 # devices of any network can land here. Surface as
                 # ``null`` so the WebUI knows not to render a badge.
                 "network_id": None,
+                "lap_pct": None,
             }]
             for gid, group in enumerate(ctx.groups()):
                 name = getattr(group, "name", f"Group {gid}")
@@ -479,6 +480,7 @@ def register_api_routes(bp, ctx):
                     "network_id": (
                         str(getattr(group, "network_id", "") or "") or None
                     ),
+                    "lap_pct": getattr(group, "lap_pct", None),
                 })
         return jsonify({"ok": True, "groups": rows})
 
@@ -2308,6 +2310,45 @@ def register_api_routes(bp, ctx):
                 return jsonify({"ok": False, "error": "static group"}), 400
             group.name = name or group.name
             _save_groups_quietly("rename")
+        _sse_refresh(ctx, {state_scope.GROUPS})
+        return jsonify({"ok": True})
+
+    @bp.route("/api/groups/lap-positions", methods=["POST"])
+    def api_groups_lap_positions():
+        """Set where groups stand on the lap, for the track effects.
+
+        Body: ``{positions: {"<group_id>": <percent> | null, ...}}`` with
+        0 <= percent < 100 (0 = start/finish). Groups that are not named keep
+        their position; ``null`` clears it. If no group has a position, all
+        count as evenly spaced in the order of their ids; otherwise only the
+        groups with one belong to the track.
+        """
+        body = request.get_json(silent=True) or {}
+        raw = body.get("positions")
+        if not isinstance(raw, dict) or not raw:
+            return jsonify({"ok": False, "error": "positions must be an object"}), 400
+        with ctx.rl_lock:
+            groups_list = ctx.groups()
+            changes = []
+            for key, value in raw.items():
+                try:
+                    gid = int(key)
+                    pct = None if value is None else float(value)
+                except (TypeError, ValueError):
+                    return jsonify({
+                        "ok": False, "error": f"invalid position for group {key!r}",
+                    }), 400
+                if not 0 <= gid < len(groups_list) or getattr(groups_list[gid], "static_group", 0):
+                    return jsonify({"ok": False, "error": f"invalid group id {gid}"}), 400
+                if pct is not None and not 0 <= pct < 100:
+                    return jsonify({
+                        "ok": False,
+                        "error": f"position of group {gid} must be at least 0 and below 100",
+                    }), 400
+                changes.append((groups_list[gid], pct))
+            for group, pct in changes:
+                group.lap_pct = pct
+            _save_groups_quietly("lap-positions")
         _sse_refresh(ctx, {state_scope.GROUPS})
         return jsonify({"ok": True})
 

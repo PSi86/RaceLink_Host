@@ -30,6 +30,8 @@ Supported opcodes (response policy in parentheses — mirrors the proto rules):
   * OPC_GET_CONFIG(0x0A, SPECIFIC) -> GET_CONFIG_REPLY (5 B P_Config)
   * OPC_HEADLESS  (0x0B, NONE)     -> apply locally, no reply
   * OPC_INDICATE  (0x0C, NONE)     -> apply locally, no reply
+  * OPC_SEAT_COLORS (0x0F, NONE)   -> apply locally, no reply
+  * OPC_TRACK_FX  (0x10, NONE)     -> apply locally, no reply
 
 RF-config opcodes (OPC_RF_CONFIG / OPC_GET_RF_CONFIG) are LoRa-PHY only and are
 deliberately not emulated — the host never sends them to an Ethernet node.
@@ -64,6 +66,8 @@ OPC_OFFSET = 0x09
 OPC_GET_CONFIG = 0x0A
 OPC_HEADLESS = 0x0B
 OPC_INDICATE = 0x0C
+OPC_SEAT_COLORS = 0x0F
+OPC_TRACK_FX = 0x10
 OPC_ACK = 0x7E
 
 BROADCAST_RECV3 = b"\xFF\xFF\xFF"
@@ -213,6 +217,10 @@ class MockNode:
             print(f"[{self.mac6.hex().upper()}] OFFSET ({len(body)} B)")
         elif opc == OPC_INDICATE:
             print(f"[{self.mac6.hex().upper()}] INDICATE ({len(body)} B)")
+        elif opc == OPC_SEAT_COLORS:
+            print(f"[{self.mac6.hex().upper()}] SEAT_COLORS ({len(body)} B)")
+        elif opc == OPC_TRACK_FX:
+            print(f"[{self.mac6.hex().upper()}] TRACK_FX ({len(body)} B)")
         elif opc == OPC_HEADLESS:
             print(f"[{self.mac6.hex().upper()}] HEADLESS ({len(body)} B)")
         else:
