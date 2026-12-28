@@ -16,7 +16,8 @@ Batch B replaced this entirely:
   ``EV_TX_REJECTED`` -> ``REJECTED(reason)``) bounded by a single 2 s
   deadlock guard.
 * Pipelining isn't supported; one frame in flight at a time enforced by
-  the ``_tx_lock``.
+  the ``_send_lock`` (until 2026-12-28 only promised: ``_tx_lock`` was
+  released during the wait).
 
 The barrier-pinning tests in this module no longer have anything to pin
 — the constants and helper they referenced were deleted from

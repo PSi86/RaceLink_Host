@@ -10,12 +10,10 @@ LoRa airtime, NOT by N × airtime).
 
 Rationale for threads over a dispatch/await split
 -------------------------------------------------
-The transport's ``_send_m2n`` holds ``_tx_lock`` across the USB write
-AND the wait on ``EV_TX_DONE`` — the same lock the RX reader thread
-acquires briefly to populate ``_pending_send_outcome``. Splitting
-``_send_m2n`` into separate dispatch + await calls would release the
-lock between phases and open a race window in which a second caller
-could clobber the outcome slot.
+The transport's ``_send_m2n`` holds ``_send_lock`` across the USB write
+AND the wait on ``EV_TX_DONE``. Splitting ``_send_m2n`` into separate
+dispatch + await calls would release the lock between phases and open a
+race window in which a second caller could clobber the outcome slot.
 
 Worker threads sidestep this cleanly: each thread runs the existing
 ``_send_m2n`` end-to-end, locking discipline unchanged. Across N
