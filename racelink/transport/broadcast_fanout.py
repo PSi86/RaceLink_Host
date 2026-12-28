@@ -112,7 +112,7 @@ def broadcast_fanout(
     Threading guarantees:
         * Workers run on daemon threads, so a hung send never blocks
           process shutdown.
-        * Each worker holds its own transport's ``_tx_lock`` (via the
+        * Each worker holds its own transport's ``_send_lock`` (via the
           existing ``_send_m2n`` discipline). Two workers on the SAME
           transport would serialise on that lock — by construction we
           never schedule two workers on one transport here, since the
