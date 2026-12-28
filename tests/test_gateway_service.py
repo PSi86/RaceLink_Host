@@ -403,6 +403,32 @@ class GatewayServiceTests(unittest.TestCase):
         self.assertEqual(result["expected"], 1)
         self.assertEqual(len(controller.transport.sent_stream), 1)
 
+    def test_send_stream_does_not_repeat_when_nobody_is_online(self):
+        # Bench, 2026-12-28: two start blocks were switched off, and every slot
+        # went out three times. The radio was busy for 29 s after a heat change.
+        for link_online, frames in ((False, 1), (True, 3)):
+            for target in ("group", "expected_devices", "device"):
+                with self.subTest(link_online=link_online, target=target):
+                    controller = FakeController()
+                    controller.dev.groupId = 7
+                    controller.dev.link_online = link_online
+                    service = GatewayService(controller)
+                    # Nobody answers; do not wait for it in the test.
+                    service.send_and_match = lambda send_fn, _matcher, **_kw: (
+                        send_fn(), ([], "no_reply")
+                    )[1]
+
+                    result = service.send_stream(b"\x01\x02", **{
+                        "group": {"groupId": 7},
+                        "expected_devices": {
+                            "groupId": 7, "expected_devices": [controller.dev],
+                        },
+                        "device": {"device": controller.dev},
+                    }[target])
+
+                    self.assertEqual(len(controller.transport.sent_stream), frames)
+                    self.assertEqual(result, {"expected": 1, "acked": 0})
+
     def test_send_stream_expected_devices_scopes_ack_set(self):
         # A group broadcast with an explicit expected_devices set waits ONLY
         # for those devices — other online group members (e.g. a non-startblock
