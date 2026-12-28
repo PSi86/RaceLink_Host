@@ -5,6 +5,8 @@ from racelink.services.gateway_service import GatewayService
 from racelink.services.pending_requests import PendingMatcher
 from racelink.state.repository import DeviceRepository, GroupRepository
 from racelink.transport import EV_STATE_CHANGED, GATEWAY_STATE_IDLE, LP
+from racelink.transport.gateway_events import TX_REJECT_TXPENDING
+from racelink.transport.gateway_serial import SendOutcome
 
 
 # Helper: emulate the gateway closing a Timed RX window. Pre-Batch-B this
@@ -1182,6 +1184,25 @@ class SendAndWaitWithRetriesTests(unittest.TestCase):
         })
 
         self.assertFalse(controller.dev.link_online)
+
+
+class SendConfigOutcomeTests(unittest.TestCase):
+    """Without waiting for an ACK, the outcome of the send is all there is."""
+
+    def _send(self, outcome):
+        controller = FakeController()
+        controller.transport.send_config = lambda **kwargs: outcome
+        return GatewayService(controller).send_config(
+            0x81, data0=1, recv3=bytes.fromhex("DDEEFF"),
+        )
+
+    def test_refused_message_is_returned_with_its_reason(self):
+        result = self._send(SendOutcome.rejected(TX_REJECT_TXPENDING))
+        self.assertFalse(result)
+        self.assertEqual(result.reason_name, "txPending")
+
+    def test_sent_message_is_truthy(self):
+        self.assertTrue(self._send(SendOutcome.success()))
 
 
 if __name__ == "__main__":

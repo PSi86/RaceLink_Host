@@ -414,6 +414,18 @@ def _gateway_status(ctx) -> dict:
     }
 
 
+def _send_failure_text(outcome) -> str:
+    """Say what became of a message that was not sent (a falsy ``SendOutcome``)."""
+    code = getattr(outcome, "code", None)
+    if code == "REJECTED":
+        return f"the gateway refused the message ({outcome.reason_name}), it was not sent"
+    if code == "TIMEOUT":
+        return "the gateway did not confirm the message, it may not have been sent"
+    if code == "USB_ERROR":
+        return f"writing to the gateway failed: {outcome.detail}"
+    return "no gateway for this device, nothing was sent"
+
+
 def register_api_routes(bp, ctx):
     host_wifi_service = ctx.services["host_wifi"]
     ota_service = ctx.services["ota"]
@@ -2655,9 +2667,9 @@ def register_api_routes(bp, ctx):
 
         try:
             if hasattr(ctx.rl_instance, "sendConfig"):
-                ctx.rl_instance.sendConfig(option=option, data0=data0, data1=data1, data2=data2, data3=data3, recv3=recv3)
+                outcome = ctx.rl_instance.sendConfig(option=option, data0=data0, data1=data1, data2=data2, data3=data3, recv3=recv3)
             else:
-                ctx.rl_instance.transport.send_config(recv3=recv3, option=option, data0=data0, data1=data1, data2=data2, data3=data3)
+                outcome = ctx.rl_instance.transport.send_config(recv3=recv3, option=option, data0=data0, data1=data1, data2=data2, data3=data3)
         except Exception as ex:
             # log-and-translate: include the type so e.g. AttributeError
             # (renamed method, like the historical sendGroupControl
@@ -2668,6 +2680,11 @@ def register_api_routes(bp, ctx):
             return jsonify({
                 "ok": False, "error": f"{type(ex).__name__}: {ex}",
             }), 500
+
+        if not outcome:
+            error = _send_failure_text(outcome)
+            ctx.log(f"RaceLink: config failed: {error}")
+            return jsonify({"ok": False, "error": error}), 502
 
         # Diagnostic only — the gateway drives the actual state via
         # EV_STATE_CHANGED. Pre-Batch-B we set state="TX" + tx_pending=True
