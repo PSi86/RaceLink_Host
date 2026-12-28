@@ -2985,7 +2985,8 @@ def register_api_routes(bp, ctx):
 
         # Diagnostic only — gateway-driven state mirror updates via
         # EV_STATE_CHANGED (Batch B; see MasterState.apply_gateway_state).
-        ctx.sse.master.set(last_event="CONTROL_SENT")
+        if changed:
+            ctx.sse.master.set(last_event="CONTROL_SENT")
         return jsonify({"ok": True, "changed": changed})
 
     @bp.route("/api/devices/indicate", methods=["POST"])

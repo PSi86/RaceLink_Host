@@ -388,6 +388,7 @@ class DevicesControlRoutesTests(_ControlRouteCase):
         self.assertTrue(result["ok"])
         self.assertEqual(result["changed"], 0,
                          "transport-failure must surface as changed=0")
+        self.assertEqual(ctx.sse.master.snapshots, [], "nothing was sent")
 
     def test_device_path_propagates_failure_into_changed(self):
         """Same B2 contract on the per-device path: a False return from

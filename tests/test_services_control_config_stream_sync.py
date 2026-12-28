@@ -2,6 +2,8 @@ import unittest
 
 from racelink.domain import RL_Device
 from racelink.services import ConfigService, ControlService, StreamService, SyncService
+from racelink.transport.gateway_events import TX_REJECT_TXPENDING
+from racelink.transport.gateway_serial import SendOutcome
 
 
 class FakeTransport:
@@ -303,6 +305,85 @@ class ActiveSendServiceTests(unittest.TestCase):
         self.assertEqual(len(gateway.sync_calls), 1)
         self.assertEqual(len(gateway.stream_calls), 1)
         self.assertEqual(result, {"expected": 1, "acked": 1})
+
+
+class _AnsweringTransport(FakeTransport):
+    """Answers like the real one, with the outcome of the send."""
+
+    def __init__(self, outcome):
+        super().__init__()
+        self.outcome = outcome
+
+    def send_preset(self, **kwargs):
+        super().send_preset(**kwargs)
+        return self.outcome
+
+    def send_control(self, **kwargs):
+        super().send_control(**kwargs)
+        return self.outcome
+
+    def send_offset(self, **kwargs):
+        super().send_offset(**kwargs)
+        return self.outcome
+
+    def send_indicate(self, **kwargs):
+        return self.outcome
+
+
+class MessageNotSentTests(unittest.TestCase):
+    """These messages have no ACK: the outcome of the send is all there is.
+
+    It used to be ignored. A refused message counted as sent, and the Host
+    showed the new state for nodes that never got it."""
+
+    NOT_SENT = (
+        SendOutcome.rejected(TX_REJECT_TXPENDING),
+        SendOutcome.timeout(),
+        SendOutcome.usb_error(detail="unplugged"),
+    )
+
+    def _service(self, outcome):
+        controller = FakeController()
+        controller.transport = _AnsweringTransport(outcome)
+        for device in controller.devices:
+            device.flags, device.presetId = 3, 4
+            device.brightness, device.effectId = 5, 6
+        return controller, ControlService(controller, FakeGateway())
+
+    @staticmethod
+    def _sends(controller, service):
+        node = controller.devices[0]
+        params = {"presetId": 9, "mode": 8, "brightness": 77}
+        return {
+            "preset to a node": lambda: service.send_wled_preset(targetDevice=node, params=params),
+            "preset to a group": lambda: service.send_wled_preset(targetGroup=2, params=params),
+            "colours to a node": lambda: service.send_control(targetDevice=node, params=params),
+            "colours to a group": lambda: service.send_control(targetGroup=2, params=params),
+            "offset to a node": lambda: service.send_offset(targetDevice=node, mode="explicit", offset_ms=10),
+            "offset to a group": lambda: service.send_offset(targetGroup=2, mode="explicit", offset_ms=10),
+            "indicator": lambda: service.send_device_indicate(node, 4, 5),
+        }
+
+    def test_is_reported_and_the_shown_state_stays(self):
+        for outcome in self.NOT_SENT:
+            for name in self._sends(*self._service(outcome)):
+                with self.subTest(name, outcome=outcome.code):
+                    controller, service = self._service(outcome)
+                    with self.assertLogs("racelink.services.control_service", "WARNING") as logs:
+                        # "is", because the web route compares with "is False".
+                        self.assertIs(self._sends(controller, service)[name](), False)
+                    self.assertIn(outcome.reason_name or outcome.code, logs.output[0])
+                    for device in controller.devices:
+                        self.assertEqual(
+                            (device.flags, device.presetId, device.brightness, device.effectId),
+                            (3, 4, 5, 6),
+                        )
+
+    def test_a_sent_message_is_still_a_success(self):
+        for name in self._sends(*self._service(SendOutcome.success())):
+            with self.subTest(name):
+                controller, service = self._service(SendOutcome.success())
+                self.assertIs(self._sends(controller, service)[name](), True)
 
 
 if __name__ == "__main__":

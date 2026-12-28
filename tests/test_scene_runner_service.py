@@ -16,7 +16,10 @@ from racelink.services.scenes_service import (
     KIND_WLED_PRESET,
     SceneService,
 )
+from racelink.services.control_service import ControlService
 from racelink.services.scene_runner_service import SceneRunnerService
+from racelink.transport.gateway_events import TX_REJECT_TXPENDING
+from racelink.transport.gateway_serial import SendOutcome
 
 
 class _FakeDevice:
@@ -1382,6 +1385,57 @@ class SceneRunnerTotalDurationTests(_SceneFixture):
         self.assertEqual(result.error, "scene_not_found")
         self.assertGreaterEqual(result.total_duration_ms, 0)
         self.assertIn("total_duration_ms", result.to_dict())
+
+
+class RefusedMessageTests(_SceneFixture):
+    """A scene with the real ControlService and a gateway that refuses once."""
+
+    def _run(self, *, stop_on_error):
+        outcomes = [SendOutcome.rejected(TX_REJECT_TXPENDING), SendOutcome.success()]
+        sent = []
+
+        class Transport:
+            def send_preset(self, **kwargs):
+                sent.append(kwargs["preset_id"])
+                return outcomes.pop(0)
+
+        class Controller(_FakeController):
+            transport = Transport()
+            device_repository = type("Repo", (), {"list": staticmethod(lambda: [])})()
+
+        self.scenes.create(
+            label="X",
+            actions=[
+                {"kind": KIND_WLED_PRESET, "target": {"kind": "group", "value": 1},
+                 "params": {"presetId": preset_id, "brightness": 100}}
+                for preset_id in (11, 12)
+            ],
+            stop_on_error=stop_on_error,
+        )
+        controller = Controller()
+        runner = SceneRunnerService(
+            controller=controller,
+            scenes_service=self.scenes,
+            control_service=ControlService(controller, None),
+            sync_service=_RecordingSyncService(),
+            rl_presets_service=None,
+            sleep=lambda s: None,
+            clock_ms=lambda: 0,
+        )
+        return runner.run("x"), sent
+
+    def test_stops_the_scene(self):
+        result, sent = self._run(stop_on_error=True)
+        self.assertEqual(sent, [11])
+        self.assertFalse(result.ok)
+        self.assertEqual(result.aborted_at_index, 0)
+        self.assertEqual([a.error for a in result.actions], ["send_failed", "skipped: aborted"])
+
+    def test_plays_on_without_stop_on_error_and_shows_the_failure(self):
+        result, sent = self._run(stop_on_error=False)
+        self.assertEqual(sent, [11, 12])
+        self.assertFalse(result.ok)
+        self.assertEqual([a.state for a in result.actions], ["error", "ok"])
 
 
 if __name__ == "__main__":
