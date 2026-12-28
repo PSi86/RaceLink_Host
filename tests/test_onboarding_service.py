@@ -245,7 +245,7 @@ class CaseBMigrateTests(unittest.TestCase):
         )
         gateway = controller.gateway_service
         gateway.next_set_node_result = {"ok": False, "error": "timeout"}
-        gateway.query_node_rf_config = lambda mac: {"ok": mac == "AABBCCDDEEFF"}
+        gateway.query_node_rf_config = lambda mac, **_kw: {"ok": mac == "AABBCCDDEEFF"}
 
         import racelink.services.onboarding_service as mod
         original_wait = mod._REBOOT_WAIT_S

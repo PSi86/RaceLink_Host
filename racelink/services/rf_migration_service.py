@@ -75,6 +75,11 @@ logger = logging.getLogger(__name__)
 # safe upper bound.
 _REBOOT_WAIT_S = 4.0
 
+# How often to look for nodes that have not answered on the new channel. A
+# restarted node reacts to nothing but the discovery broadcast until it has a
+# group, so one lost packet would make it look lost (bench, 2026-12-28: 1 of 8).
+_SEARCH_ROUNDS = 3
+
 
 # P_RfConfig wire-format fields. The migration engine only considers
 # these for the "already on target" equality check; helper fields like
@@ -118,28 +123,33 @@ def _rf_equal(a: Optional[dict], b: Optional[dict]) -> bool:
 def devices_on_channel(controller, macs: Iterable[str], transport=None) -> set[str]:
     """Return those of ``macs`` that answer on the gateway's current channel.
 
-    A restarted node has no group, so one discovery for group 0 reaches most
-    of them. A node that announced itself earlier already has its group back
-    and ignores that discovery; it is asked directly. The discovery also runs
-    for an empty ``macs``: it brings back nodes that waited on this channel.
+    A restarted node has no group and answers a discovery for group 0. A node
+    that announced itself earlier already has its group back and ignores that
+    discovery; it is asked directly. Both are repeated while a node is missing.
+    The discovery also runs for an empty ``macs``: it brings back nodes that
+    waited on this channel.
     """
-    wanted = {str(m or "").strip().upper() for m in macs}
-    wanted.discard("")
+    missing = {str(m or "").strip().upper() for m in macs}
+    missing.discard("")
     heard: set[str] = set()
-    try:
-        # One gateway only: an answer through another one proves nothing.
-        kwargs = {} if transport is None else {"transport": transport}
-        reply = controller.discovery_service.discover_devices(group_filter=0, **kwargs)
-        heard = {str(m).strip().upper() for m in reply.get("responders") or ()}
-    except Exception:
-        logger.exception("devices_on_channel: discover_devices raised")
-    for mac in sorted(wanted - heard):
+    # One gateway only: an answer through another one proves nothing.
+    kwargs = {} if transport is None else {"transport": transport}
+    for _ in range(_SEARCH_ROUNDS):
         try:
-            if controller.gateway_service.query_node_rf_config(mac).get("ok"):
-                heard.add(mac)
+            reply = controller.discovery_service.discover_devices(group_filter=0, **kwargs)
+            heard |= missing & {str(m).strip().upper() for m in reply.get("responders") or ()}
         except Exception:
-            logger.exception("devices_on_channel: query_node_rf_config raised for %s", mac)
-    return wanted & heard
+            logger.exception("devices_on_channel: discover_devices raised")
+        for mac in sorted(missing - heard):
+            try:
+                if controller.gateway_service.query_node_rf_config(mac, attempts=1).get("ok"):
+                    heard.add(mac)
+            except Exception:
+                logger.exception("devices_on_channel: query_node_rf_config raised for %s", mac)
+        missing -= heard
+        if not missing:
+            break
+    return heard
 
 
 def ack_missing(entry: dict) -> bool:

@@ -108,7 +108,7 @@ class _FakeGatewayService:
         self.node_calls.append(call)
         return dict(self._node_results.get(mac, {"ok": True, "ack_status": 0}))
 
-    def query_node_rf_config(self, mac, *, timeout_s=None):
+    def query_node_rf_config(self, mac, *, timeout_s=None, attempts=None):
         self.queried.append(mac)
         if mac in self._reachable:
             return {"ok": True, "rf_config": {}}
@@ -127,11 +127,13 @@ class _FakeDiscovery:
     def __init__(self, responders):
         self._responders = set(str(m).upper() for m in (responders or []))
         self.asked_gateways: list = []
+        self.lost_packets = 0
 
     def discover_devices(self, *, group_filter=255, transport=None):
         self.asked_gateways.append(getattr(transport, "ident_mac", None))
+        lost = len(self.asked_gateways) <= self.lost_packets
         return {"found": len(self._responders),
-                "responders": set(self._responders),
+                "responders": set() if lost else set(self._responders),
                 "assigned_group": None}
 
 
@@ -405,6 +407,20 @@ class FourPhaseFlowTests(unittest.TestCase):
         # Only the network's own gateway can prove the new channel.
         self.assertEqual(disc.asked_gateways, ["GW-A"])
         self.assertEqual(gw.queried, ["AABBCC222222"])
+
+    def test_a_lost_discovery_packet_is_repeated(self):
+        # The node has no group yet, so it answers no direct question either.
+        dev = _device("AABBCC111111", network_id="net-a")
+        for lost, found in ((1, True), (2, True), (3, False)):
+            with self.subTest(lost=lost):
+                _ctrl, _gw, disc, _bind, svc, _net = _make_service(
+                    devices=[dev], responders=["AABBCC111111"],
+                )
+                disc.lost_packets = lost
+                with _no_sleep():
+                    res = svc.migrate_network_to("net-a", _NEW_CFG)
+                self.assertEqual(res["stranded"], [] if found else ["AABBCC111111"])
+                self.assertEqual(len(disc.asked_gateways), min(lost + 1, 3))
 
     def test_node_that_has_its_group_back_is_not_stranded(self):
         dev = _device("AABBCC111111", network_id="net-a")
