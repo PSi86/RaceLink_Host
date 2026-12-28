@@ -310,13 +310,11 @@ class HostWifiService:
     ) -> str:
         """Connect to the first visible SSID from ``ssids`` using ``password``.
 
-        ``nmcli dev wifi connect`` creates (or reuses) one persistent NM
-        profile per distinct SSID. The profile is keyed on the SSID — so
-        connecting to ten different WLED nodes that all broadcast
-        ``WLED_RaceLink_AP`` produces exactly one profile entry, updated
-        in place when the password changes. We deliberately don't delete
-        the profile after the OTA: it would just churn the NM
-        configuration and force a re-authorisation on the next run.
+        There is one persistent NM profile per distinct SSID, created anew
+        for each connect. Connecting to ten WLED nodes that all broadcast
+        ``WLED_RaceLink_AP`` leaves exactly one profile, bound to the last
+        node. We deliberately don't delete it after the OTA: it would just
+        churn the NM configuration.
 
         BSSID selection cascade (per scan iteration):
 
@@ -643,6 +641,24 @@ class HostWifiService:
         # on ``dev wifi connect`` too, with a clearer message). We
         # don't want a delete-step hiccup to mask the real error.
 
+    def _is_wpa2(self, iface: str, bssid: str) -> bool:
+        """Does the last scan show the access point ``bssid`` with WPA2?"""
+        proc = self.nmcli_run(
+            ["-t", "-f", "BSSID,SECURITY", "dev", "wifi", "list", "ifname", iface, "--rescan", "no"],
+            timeout_s=8.0,
+        )
+        for line in (proc.stdout or "").splitlines():
+            fields = self._split_nmcli_terse_fields(line)
+            if len(fields) >= 2 and fields[0].upper() == bssid.upper():
+                return "WPA2" in fields[1].split()
+        return False
+
+    def _con_up(self, ssid: str, *, iface: str, bssid: str, wait_s: int) -> subprocess.CompletedProcess:
+        args = ["--wait", str(wait_s), "con", "up", "id", ssid, "ifname", iface]
+        if bssid:
+            args += ["ap", bssid]
+        return self.nmcli_run(args, timeout_s=float(wait_s) + 10.0)
+
     def _nmcli_connect_once(
         self,
         ssid: str,
@@ -652,28 +668,43 @@ class HostWifiService:
         bssid: str,
         wait_s: int,
     ) -> tuple:
-        """One ``nmcli dev wifi connect``, with a second try without DHCP.
+        """Connect to ``ssid``, with a second try without DHCP.
 
         Returns ``(returncode, combined_stderr_stdout)``. Used by
-        :meth:`_dev_wifi_connect` so the PSK and open-AP-fallback paths
-        share one source of truth for the argv layout. ``password=None``
-        omits the ``password`` argument entirely — the right call for
+        :meth:`_dev_wifi_connect` for the PSK and the open-AP path.
+        ``password=None`` omits the password entirely — the right call for
         an open AP (NM rejects ``password <X>`` if the BSS shows no
         security with ``key-mgmt: property is missing``).
 
-        If that times out, the host may have joined the node's WiFi without
-        getting an address, so it tries again with one of its own.
+        All nodes use the same SSID, and ``nmcli dev wifi connect`` ignores
+        ``bssid`` for the connection it creates (seen with 1.52.1, against
+        its manual): the host then joins any of them, or changes to another
+        one later. So create the connection for a WPA2 node here, bound to
+        its BSSID. NM works out any other security itself.
+
+        If connecting times out, the host may have joined the node's WiFi
+        without getting an address, so it tries again with one of its own.
         """
-        args = [
-            "--wait", str(min(wait_s, _ADDRESS_WAIT_S)),
-            "dev", "wifi", "connect", ssid,
-            "ifname", iface,
-        ]
-        if password:
-            args += ["password", password]
-        if bssid:
-            args += ["bssid", bssid]
-        proc = self.nmcli_run(args, timeout_s=max(15.0, min(70.0, float(wait_s) + 10.0)))
+        first_wait_s = min(wait_s, _ADDRESS_WAIT_S)
+        if password and bssid and self._is_wpa2(iface, bssid):
+            proc = self.nmcli_run([
+                "con", "add", "type", "wifi", "con-name", ssid, "ifname", iface, "ssid", ssid,
+                "802-11-wireless.bssid", bssid,
+                "wifi-sec.key-mgmt", "wpa-psk", "wifi-sec.psk", password,
+            ], timeout_s=10.0)
+            if proc.returncode == 0:
+                proc = self._con_up(ssid, iface=iface, bssid=bssid, wait_s=first_wait_s)
+        else:
+            args = [
+                "--wait", str(first_wait_s),
+                "dev", "wifi", "connect", ssid,
+                "ifname", iface,
+            ]
+            if password:
+                args += ["password", password]
+            if bssid:
+                args += ["bssid", bssid]
+            proc = self.nmcli_run(args, timeout_s=first_wait_s + 10.0)
         out = (proc.stderr or proc.stdout or "").strip()
         if proc.returncode == _NMCLI_TIMEOUT and self._connect_with_static_address(
             ssid, iface=iface, bssid=bssid, wait_s=wait_s,
@@ -693,14 +724,10 @@ class HostWifiService:
             "con", "modify", "id", ssid,
             "ipv4.method", "manual", "ipv4.addresses", _STATIC_ADDRESS,
             "ipv6.method", "disabled",
-            # Without this, NM may pick another node with the same SSID.
             "802-11-wireless.bssid", bssid,
         ], timeout_s=10.0)
         if proc.returncode == 0:
-            args = ["--wait", str(wait_s), "con", "up", "id", ssid, "ifname", iface]
-            if bssid:
-                args += ["ap", bssid]
-            proc = self.nmcli_run(args, timeout_s=float(wait_s) + 10.0)
+            proc = self._con_up(ssid, iface=iface, bssid=bssid, wait_s=wait_s)
         if proc.returncode != 0:
             logger.warning(
                 "AP %r: connecting with a fixed address failed (%d): %s",
@@ -709,7 +736,7 @@ class HostWifiService:
         return proc.returncode == 0
 
     def _dev_wifi_connect(self, ssid: str, password: str, *, iface: str, bssid: str, timeout_s: float) -> None:
-        """Run ``nmcli dev wifi connect <ssid> [password <pass>] ...``.
+        """Connect ``iface`` to ``ssid``; see :meth:`_nmcli_connect_once`.
 
         ``nmcli`` honours ``--wait`` for both the scan and the activation;
         clamp it to a sensible band so a stuck device doesn't hold the
@@ -779,7 +806,7 @@ class HostWifiService:
                 f"  {hint}\n"
                 f"Raw nmcli output: {out}"
             )
-        raise RuntimeError(f"nmcli dev wifi connect failed ({rc}): {out}")
+        raise RuntimeError(f"nmcli could not connect ({rc}): {out}")
 
     def disconnect_ap(self, ssid: str, timeout_s: float = 20.0) -> None:
         """Bring the named NM connection (= SSID) down post-OTA so the
