@@ -107,7 +107,7 @@ class FwUpdateMetaSurfaceTests(unittest.TestCase):
     }
 
     def _run(self, *, macs, ota=None, host_wifi=None, stop_on_error=False,
-             cancel_after_n: int | None = None, rl_instance=None):
+             cancel_after_n: int | None = None, rl_instance=None, retries=1):
         tm = _RecordingTaskManager(cancel_after_n=cancel_after_n)
         svc = _make_service(ota=ota, host_wifi=host_wifi)
         if rl_instance is None:
@@ -124,7 +124,7 @@ class FwUpdateMetaSurfaceTests(unittest.TestCase):
             fw_info={"id": "fw1", "name": "fw.bin", "size": 100, "sha256": "x", "path": "/tmp/fw.bin"},
             presets_info=None,
             cfg_info=None,
-            retries=1,
+            retries=retries,
             stop_on_error=stop_on_error,
             wifi=self.WIFI,
             host_wifi_enable=True,
@@ -301,6 +301,38 @@ class FwUpdateSummaryTests(FwUpdateMetaSurfaceTests):
         # First device ran to completion, cancel landed at the second
         # device's loop-entry check → cancelled_after=1.
         self.assertEqual(result.get("summary"), "cancelled after 1/2 device(s)")
+
+
+class FwUpdateRightNodeTests(FwUpdateMetaSurfaceTests):
+    """The host may end up on another node between two upload attempts.
+
+    Every node answers at 4.3.2.1, so only its MAC tells which one it is.
+    """
+
+    NODE = {"mac": "ab:cd", "ver": "0.15", "arch": "esp32", "name": "node"}
+
+    def _run_with(self, answers, uploads):
+        ota = _ok_response()
+        ota.wait_for_expected_node.side_effect = answers
+        ota.wled_upload_firmware.side_effect = uploads
+        with mock.patch("racelink.services.ota_workflow_service.time.sleep"):
+            _metas, result = self._run(macs=["AA:BB"], ota=ota, retries=3)
+        return ota, result
+
+    def test_no_second_upload_to_another_node(self):
+        # Node verified, first upload breaks off, then another node answers.
+        ota, result = self._run_with(
+            [self.NODE, self.NODE, None, None], [RuntimeError("connection reset"), None, None],
+        )
+        self.assertEqual(ota.wled_upload_firmware.call_count, 1)
+        error = str(result["errors"][0])
+        self.assertIn("mac:AA:BB", error)
+        self.assertIn("connection reset", error)
+
+    def test_second_upload_when_the_node_is_back(self):
+        ota, result = self._run_with([self.NODE] * 3, [RuntimeError("connection reset"), None])
+        self.assertEqual(ota.wled_upload_firmware.call_count, 2)
+        self.assertEqual(result["errors"], [])
 
 
 class FwUpdatePostUploadDisconnectTests(FwUpdateMetaSurfaceTests):
