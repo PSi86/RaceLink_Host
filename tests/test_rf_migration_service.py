@@ -18,14 +18,15 @@ Plus the cross-cutting contracts:
   * Phase-2 failure leaves the bind service alone (re-evaluate is
     only called on full success).
   * Empty push-set still progresses through Phases 2+3.
-  * Devices that fail Phase-1 push are not in the verification set
-    (a missing ACK means they probably never received the config,
-    so we don't poke their entry post-reboot).
+  * Devices that reject the Phase-1 push are not in the verification
+    set. A missing ACK is no rejection: whether the node moved is
+    decided by asking on the new channel.
 """
 
 from __future__ import annotations
 
 import unittest
+from types import SimpleNamespace
 
 from racelink.domain.models import RL_Device, RL_Network
 from racelink.services.rf_migration_service import RfMigrationService
@@ -91,8 +92,12 @@ class _FakeGatewayService:
     ``node_results`` (keyed by mac) and ``gateway_result``.
     """
 
-    def __init__(self, *, node_results=None, gateway_result=None):
+    def __init__(self, *, node_results=None, gateway_result=None, reachable=()):
         self._node_results = dict(node_results or {})
+        # Nodes that have their group back: they ignore a discovery for group
+        # 0 but answer a direct question.
+        self._reachable = set(reachable)
+        self.queried: list[str] = []
         self._gateway_result = dict(gateway_result or {"ok": True, "reason": 0})
         self.node_calls: list[dict] = []
         self.gateway_calls: list[dict] = []
@@ -102,6 +107,12 @@ class _FakeGatewayService:
                 "transport_ident": getattr(transport, "ident_mac", None)}
         self.node_calls.append(call)
         return dict(self._node_results.get(mac, {"ok": True, "ack_status": 0}))
+
+    def query_node_rf_config(self, mac, *, timeout_s=None):
+        self.queried.append(mac)
+        if mac in self._reachable:
+            return {"ok": True, "rf_config": {}}
+        return {"ok": False, "error": "timeout"}
 
     def set_gateway_rf_config(self, rf_config, *, persist=True, transport=None, timeout_s=1.0):
         self.gateway_calls.append({
@@ -115,16 +126,24 @@ class _FakeGatewayService:
 class _FakeDiscovery:
     def __init__(self, responders):
         self._responders = set(str(m).upper() for m in (responders or []))
+        self.asked_gateways: list = []
 
-    def discover_devices(self, *, group_filter=255):
+    def discover_devices(self, *, group_filter=255, transport=None):
+        self.asked_gateways.append(getattr(transport, "ident_mac", None))
         return {"found": len(self._responders),
                 "responders": set(self._responders),
                 "assigned_group": None}
 
 
 class _FakeBindService:
-    def __init__(self):
+    def __init__(self, gateway_rf_config=None):
         self.re_evaluated: list[str] = []
+        self._gateway_rf_config = gateway_rf_config
+
+    def get(self, _ident_mac):
+        if self._gateway_rf_config is None:
+            return None
+        return SimpleNamespace(rf_config_actual=dict(self._gateway_rf_config))
 
     def re_evaluate(self, ident_mac):
         self.re_evaluated.append(str(ident_mac).upper())
@@ -184,27 +203,29 @@ def _device(mac, *, network_id, link_online=True, last_known_rf_config=None):
 
 
 def _make_service(*, devices, transports=("GW-A",), node_results=None,
-                  gateway_result=None, responders=None, network_id=None):
+                  gateway_result=None, responders=None, network_id=None,
+                  reachable=(), gateway_rf_config=_OLD_CFG):
     network_id = network_id or "net-a"
     net = RL_Network(id=network_id, name="Track A",
                      gateway_mac=transports[0], rf_config=dict(_OLD_CFG))
-    gw = _FakeGatewayService(node_results=node_results, gateway_result=gateway_result)
+    gw = _FakeGatewayService(node_results=node_results, gateway_result=gateway_result,
+                             reachable=reachable)
     disc = _FakeDiscovery(responders if responders is not None else [d.addr for d in devices])
     ctrl = _FakeController(
         networks=[net], devices=devices,
         transports=[_FakeTransport(m) for m in transports],
         gateway_service=gw, discovery_service=disc,
     )
-    bind = _FakeBindService()
+    bind = _FakeBindService(gateway_rf_config)
     svc = RfMigrationService(controller=ctrl, bind_service=bind)
     return ctrl, gw, disc, bind, svc, net
 
 
 class PreCheckFilterTests(unittest.TestCase):
 
-    def test_skips_devices_already_on_target(self):
+    def test_skips_offline_devices_already_on_target(self):
         devs = [
-            _device("AABBCC112233", network_id="net-a",
+            _device("AABBCC112233", network_id="net-a", link_online=False,
                     last_known_rf_config=_NEW_CFG),
             _device("AABBCC112244", network_id="net-a",
                     last_known_rf_config=_OLD_CFG),
@@ -221,6 +242,34 @@ class PreCheckFilterTests(unittest.TestCase):
         self.assertEqual(res["summary"]["skipped_already_target"],
                          ["AABBCC112233"])
         self.assertEqual(res["summary"]["push_count"], 1)
+
+    def test_online_device_moves_although_the_stored_value_names_the_target(self):
+        # It answers on the gateway's channel, which is not the target. The
+        # stored value is stale; skipping the device would leave it behind.
+        for gateway_rf_config in (_OLD_CFG, None):
+            with self.subTest(gateway_rf_config=gateway_rf_config):
+                dev = _device("AABBCC112233", network_id="net-a",
+                              last_known_rf_config=_NEW_CFG)
+                _ctrl, gw, _disc, _bind, svc, _net = _make_service(
+                    devices=[dev], gateway_rf_config=gateway_rf_config,
+                )
+                with _no_sleep():
+                    res = svc.migrate_network_to("net-a", _NEW_CFG)
+
+                self.assertEqual([c["mac"] for c in gw.node_calls], ["AABBCC112233"])
+                self.assertEqual(res["summary"]["skipped_already_target"], [])
+
+    def test_nothing_to_push_when_gateway_and_device_are_on_the_target(self):
+        dev = _device("AABBCC112233", network_id="net-a",
+                      last_known_rf_config=_NEW_CFG)
+        _ctrl, gw, _disc, _bind, svc, _net = _make_service(
+            devices=[dev], gateway_rf_config=_NEW_CFG,
+        )
+        with _no_sleep():
+            res = svc.migrate_network_to("net-a", _NEW_CFG)
+
+        self.assertEqual(gw.node_calls, [])
+        self.assertEqual(res["summary"]["skipped_already_target"], ["AABBCC112233"])
 
     def test_skips_offline_devices_by_default(self):
         devs = [
@@ -328,6 +377,77 @@ class FourPhaseFlowTests(unittest.TestCase):
         self.assertEqual(d1.last_known_rf_config, _NEW_CFG)
         self.assertNotEqual(getattr(d2, "last_known_rf_config", None), _NEW_CFG)
 
+    def test_missing_ack_does_not_count_when_the_node_answers_on_the_target(self):
+        # Node firmware up to 0.1.14 restarts before its ACK is on the air.
+        # One node waits for its group, the other has it back already.
+        devs = [
+            _device("AABBCC111111", network_id="net-a"),
+            _device("AABBCC222222", network_id="net-a"),
+        ]
+        timeout = {"ok": False, "error": "timeout"}
+        _ctrl, gw, disc, _bind, svc, _net = _make_service(
+            devices=devs,
+            node_results={d.addr: timeout for d in devs},
+            responders=["AABBCC111111"], reachable=["AABBCC222222"],
+        )
+
+        with _no_sleep():
+            res = svc.migrate_network_to("net-a", _NEW_CFG)
+
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["per_device"], [
+            {"mac": d.addr, "status": "verified"} for d in devs
+        ])
+        self.assertEqual(res["summary"]["pushed_ok"], 2)
+        self.assertEqual(res["summary"]["pushed_fail"], 0)
+        for d in devs:
+            self.assertEqual(d.last_known_rf_config, _NEW_CFG)
+        # Only the network's own gateway can prove the new channel.
+        self.assertEqual(disc.asked_gateways, ["GW-A"])
+        self.assertEqual(gw.queried, ["AABBCC222222"])
+
+    def test_node_that_has_its_group_back_is_not_stranded(self):
+        dev = _device("AABBCC111111", network_id="net-a")
+        _ctrl, _gw, _disc, _bind, svc, _net = _make_service(
+            devices=[dev], responders=[], reachable=["AABBCC111111"],
+        )
+        with _no_sleep():
+            res = svc.migrate_network_to("net-a", _NEW_CFG)
+
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["stranded"], [])
+
+    def test_missing_ack_stays_a_failure_when_the_node_is_silent(self):
+        dev = _device("AABBCC111111", network_id="net-a",
+                      last_known_rf_config=_OLD_CFG)
+        _ctrl, _gw, _disc, _bind, svc, _net = _make_service(
+            devices=[dev], responders=[],
+            node_results={"AABBCC111111": {"ok": False, "error": "timeout"}},
+        )
+        with _no_sleep():
+            res = svc.migrate_network_to("net-a", _NEW_CFG)
+
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["summary"]["pushed_fail"], 1)
+        self.assertEqual(dev.last_known_rf_config, _OLD_CFG)
+
+    def test_changing_back_reaches_the_nodes(self):
+        # Bench, 2026-12-28: A -> B -> A left both nodes on B, reported as ok.
+        dev = _device("AABBCC111111", network_id="net-a",
+                      last_known_rf_config=_OLD_CFG)
+        ctrl, gw, _disc, _bind, svc, _net = _make_service(
+            devices=[dev],
+            node_results={"AABBCC111111": {"ok": False, "error": "timeout"}},
+        )
+        with _no_sleep():
+            svc.migrate_network_to("net-a", _NEW_CFG)
+            svc.bind_service = _FakeBindService(_NEW_CFG)
+            res = svc.migrate_network_to("net-a", _OLD_CFG)
+
+        self.assertEqual([c["rf_config"] for c in gw.node_calls], [_NEW_CFG, _OLD_CFG])
+        self.assertTrue(res["ok"])
+        self.assertEqual(dev.last_known_rf_config, _OLD_CFG)
+
     def test_push_failed_devices_skipped_in_verification(self):
         devs = [
             _device("AABBCC111111", network_id="net-a"),
@@ -374,9 +494,9 @@ class FourPhaseFlowTests(unittest.TestCase):
         self.assertEqual(len(gw.node_calls), 1)
 
     def test_empty_push_set_still_runs_gateway_switch(self):
-        # Network with one device already on target.
+        # Network with one switched-off device that is already on target.
         devs = [
-            _device("AABBCC111111", network_id="net-a",
+            _device("AABBCC111111", network_id="net-a", link_online=False,
                     last_known_rf_config=_NEW_CFG),
         ]
         _ctrl, gw, _disc, bind, svc, net = _make_service(
@@ -611,9 +731,10 @@ class MigrateDevicesToTests(unittest.TestCase):
             node_results={"AABBCC111111": {"ok": False, "error": "timeout"}},
         )
 
-        res = svc.migrate_devices_to(
-            "net-b", ["AABBCC111111"], offline_mode="force",
-        )
+        with _no_sleep():
+            res = svc.migrate_devices_to(
+                "net-b", ["AABBCC111111"], offline_mode="force",
+            )
 
         # Wire push was attempted (force mode).
         self.assertEqual(len(gw.node_calls), 1)
@@ -755,10 +876,9 @@ class MigrateDevicesToTests(unittest.TestCase):
         self.assertEqual(captured["transport_ident"], "GW-A")
 
     def test_push_failure_keeps_metadata_flipped_and_marks_stranded(self):
-        """Bug 4 fix: a wire-push timeout is the EXPECTED outcome
-        (node reboots faster than the ACK can drain). The metadata
-        flip must survive — the IDENTIFY-driven SET_GROUP on the new
-        gateway resolves the stranded state automatically."""
+        """Bug 4 fix: the metadata flip must survive a node that stays
+        silent — the IDENTIFY-driven SET_GROUP on the new gateway
+        resolves the stranded state automatically."""
         net_a = RL_Network(id="net-a", name="A", gateway_mac="GW-A",
                            rf_config=dict(_OLD_CFG))
         net_b = RL_Network(id="net-b", name="B", gateway_mac="GW-B",
@@ -769,7 +889,8 @@ class MigrateDevicesToTests(unittest.TestCase):
             node_results={"AABBCC111111": {"ok": False, "error": "timeout"}},
         )
 
-        res = svc.migrate_devices_to("net-b", ["AABBCC111111"])
+        with _no_sleep():
+            res = svc.migrate_devices_to("net-b", ["AABBCC111111"])
 
         self.assertEqual(dev.network_id, "net-b")
         self.assertEqual(dev.last_known_rf_config, _TARGET_CFG)
@@ -778,6 +899,29 @@ class MigrateDevicesToTests(unittest.TestCase):
         # Metadata-flipped accounting reflects the up-front flip — one
         # per push attempt, not one per success + one per failure.
         self.assertEqual(res["summary"]["metadata_flipped"], 1)
+
+    def test_node_that_answers_on_the_target_is_not_stranded(self):
+        net_a = RL_Network(id="net-a", name="A", gateway_mac="GW-A",
+                           rf_config=dict(_OLD_CFG))
+        net_b = RL_Network(id="net-b", name="B", gateway_mac="GW-B",
+                           rf_config=dict(_TARGET_CFG))
+        dev = _device("AABBCC111111", network_id="net-a", link_online=True)
+        ctrl, _gw, svc = _make_membership_service(
+            networks=[net_a, net_b], groups=[], devices=[dev],
+            gateway_service=_FakeGatewayService(
+                node_results={"AABBCC111111": {"ok": False, "error": "timeout"}},
+                reachable=["AABBCC111111"],
+            ),
+        )
+
+        with _no_sleep():
+            res = svc.migrate_devices_to("net-b", ["AABBCC111111"])
+
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["stranded"], [])
+        self.assertEqual(res["summary"]["pushed_ok"], 1)
+        # Asked through the target gateway only.
+        self.assertEqual(ctrl.discovery_service.asked_gateways, ["GW-B"])
 
 
 class MigrateGroupsToTests(unittest.TestCase):
@@ -873,7 +1017,8 @@ class MigrateGroupsToTests(unittest.TestCase):
             node_results={"AABBCC222222": {"ok": False, "error": "timeout"}},
         )
 
-        res = svc.migrate_groups_to("net-b", [1])
+        with _no_sleep():
+            res = svc.migrate_groups_to("net-b", [1])
 
         self.assertFalse(res["ok"])
         self.assertIn("AABBCC222222", res["stranded"])
