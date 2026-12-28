@@ -51,6 +51,13 @@ logger = logging.getLogger(__name__)
 
 SsidArg = Union[str, Sequence[str]]
 
+# A node's access point is always 4.3.2.1/24 (fixed in WLED) and hands out
+# addresses from .2 upwards. The host takes this one if it gets none.
+_STATIC_ADDRESS = "4.3.2.200/24"
+# How long to wait for an address from the node. On a good link it takes 0.2 s.
+_ADDRESS_WAIT_S = 12
+_NMCLI_TIMEOUT = 3  # nmcli's exit code for "Timeout expired"
+
 
 def _setup_command_hint() -> str:
     """Return the exact, copy-pasteable command an operator should run
@@ -645,7 +652,7 @@ class HostWifiService:
         bssid: str,
         wait_s: int,
     ) -> tuple:
-        """Single ``nmcli dev wifi connect`` invocation.
+        """One ``nmcli dev wifi connect``, with a second try without DHCP.
 
         Returns ``(returncode, combined_stderr_stdout)``. Used by
         :meth:`_dev_wifi_connect` so the PSK and open-AP-fallback paths
@@ -653,9 +660,12 @@ class HostWifiService:
         omits the ``password`` argument entirely — the right call for
         an open AP (NM rejects ``password <X>`` if the BSS shows no
         security with ``key-mgmt: property is missing``).
+
+        If that times out, the host may have joined the node's WiFi without
+        getting an address, so it tries again with one of its own.
         """
         args = [
-            "--wait", str(wait_s),
+            "--wait", str(min(wait_s, _ADDRESS_WAIT_S)),
             "dev", "wifi", "connect", ssid,
             "ifname", iface,
         ]
@@ -665,7 +675,38 @@ class HostWifiService:
             args += ["bssid", bssid]
         proc = self.nmcli_run(args, timeout_s=max(15.0, min(70.0, float(wait_s) + 10.0)))
         out = (proc.stderr or proc.stdout or "").strip()
+        if proc.returncode == _NMCLI_TIMEOUT and self._connect_with_static_address(
+            ssid, iface=iface, bssid=bssid, wait_s=wait_s,
+        ):
+            return 0, ""
         return proc.returncode, out
+
+    def _connect_with_static_address(self, ssid: str, *, iface: str, bssid: str, wait_s: int) -> bool:
+        """Connect again with a fixed address, using the profile just created.
+
+        A node answers DHCP requests by broadcast, and WiFi does not repeat a
+        lost broadcast. On the bench most of them got lost while normal
+        packets all arrived, so the connection itself was fine.
+        """
+        logger.info("AP %r: no address from the node; using %s", ssid, _STATIC_ADDRESS)
+        proc = self.nmcli_run([
+            "con", "modify", "id", ssid,
+            "ipv4.method", "manual", "ipv4.addresses", _STATIC_ADDRESS,
+            "ipv6.method", "disabled",
+            # Without this, NM may pick another node with the same SSID.
+            "802-11-wireless.bssid", bssid,
+        ], timeout_s=10.0)
+        if proc.returncode == 0:
+            args = ["--wait", str(wait_s), "con", "up", "id", ssid, "ifname", iface]
+            if bssid:
+                args += ["ap", bssid]
+            proc = self.nmcli_run(args, timeout_s=float(wait_s) + 10.0)
+        if proc.returncode != 0:
+            logger.warning(
+                "AP %r: connecting with a fixed address failed (%d): %s",
+                ssid, proc.returncode, (proc.stderr or proc.stdout or "").strip(),
+            )
+        return proc.returncode == 0
 
     def _dev_wifi_connect(self, ssid: str, password: str, *, iface: str, bssid: str, timeout_s: float) -> None:
         """Run ``nmcli dev wifi connect <ssid> [password <pass>] ...``.
