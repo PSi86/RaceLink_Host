@@ -4,9 +4,9 @@ This module is a *manual* companion to the auto-generated
 :mod:`racelink.domain.wled_effects` (which is overwritten by
 ``gen_wled_metadata.py`` whenever the bundled WLED firmware is bumped).
 The IDs below are NOT auto-extracted — they come from a hand audit of
-``wled00/FX.cpp`` documented in the WLED-side analysis doc:
+``wled00/FX.cpp`` documented in the analysis doc in RaceLink_Docs:
 
-    ../../../WLED LoRa/WLED/usermods/racelink_wled/docs/effects-deterministic.md
+    docs/reference/deterministic-effects.md
 
 Why this matters: RaceLink offset mode + ARM-on-SYNC has the master only
 push the effect configuration plus a SYNC pulse; each node renders

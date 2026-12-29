@@ -486,6 +486,8 @@ export interface SpecialUiMetaOption {
   label: string
   /** WLED effect-mode flag — frontend renders a "*" prefix for sync-safe ones. */
   deterministic?: boolean
+  /** Not offered for selection; the entry still names the effect of a device or a preset. */
+  hidden?: boolean
   /** A12 effect-slot metadata; only present in the RL-preset editor's effect select. */
   slots?: Record<string, { used?: boolean; label?: string }>
 }

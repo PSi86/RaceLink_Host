@@ -10,7 +10,12 @@ import tempfile
 import unittest
 
 from gen_wled_metadata import _collect_fx, parse_fx_metadata, parse_palette_color_rule
-from racelink.domain.specials import _normalize_select_options, serialize_rl_preset_editor_schema
+from racelink.domain.specials import (
+    WLED_EFFECT_IDS_NOT_OFFERED,
+    _normalize_select_options,
+    serialize_rl_preset_editor_schema,
+    wled_effect_mode_options,
+)
 from racelink.domain.wled_deterministic import WLED_DETERMINISTIC_EFFECT_IDS
 from racelink.domain.wled_effects import WLED_EFFECTS
 from racelink.domain.wled_palette_color_rules import WLED_PALETTE_COLOR_RULES
@@ -170,6 +175,24 @@ class CollectEffectsTests(unittest.TestCase):
         meteor = next(effect for effect in WLED_EFFECTS if effect["value"] == "76")
         self.assertFalse(meteor["slots"]["custom1"]["used"])
         self.assertIn({"value": "72", "label": "Fireworks"}, WLED_PALETTES)
+
+
+class MatrixEffectsTests(unittest.TestCase):
+    def test_matrix_effects_are_marked_and_keep_their_name(self):
+        options = wled_effect_mode_options()
+        hidden = {int(option["value"]): option["label"] for option in options if option.get("hidden")}
+        self.assertEqual(set(hidden), {114, *range(118, 128), 220})
+        self.assertEqual(set(hidden), WLED_EFFECT_IDS_NOT_OFFERED)
+        self.assertEqual(hidden[122], "Scrolling Text")
+        self.assertEqual(len(options), len(WLED_EFFECTS))
+
+    def test_no_synchronous_effect_is_hidden(self):
+        self.assertFalse(WLED_EFFECT_IDS_NOT_OFFERED & WLED_DETERMINISTIC_EFFECT_IDS)
+
+    def test_the_schema_of_the_preset_editor_carries_the_mark(self):
+        options = serialize_rl_preset_editor_schema()["ui"]["mode"]["options"]
+        self.assertTrue(next(option for option in options if option["value"] == "122")["hidden"])
+        self.assertNotIn("hidden", next(option for option in options if option["value"] == "11"))
 
 
 class NormalizeSelectOptionsTests(unittest.TestCase):

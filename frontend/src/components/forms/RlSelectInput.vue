@@ -39,6 +39,12 @@ const stringValue = computed<string>({
   },
 })
 
+// A hidden option is not offered. The selected one stays visible, so that a
+// stored value never shows as an empty field.
+const shownOptions = computed(() =>
+  props.options.filter((opt) => !opt.hidden || String(opt.value) === stringValue.value),
+)
+
 const formatLabel = (opt: SpecialVarOption): string =>
   opt.deterministic ? `* ${opt.label}` : opt.label
 </script>
@@ -54,7 +60,7 @@ const formatLabel = (opt: SpecialVarOption): string =>
       {{ placeholder || 'No presets available' }}
     </option>
     <option
-      v-for="opt in options"
+      v-for="opt in shownOptions"
       :key="String(opt.value)"
       :value="String(opt.value)"
     >

@@ -12,6 +12,8 @@ export interface SpecialVarOption {
   label: string
   /** WLED effects flagged as cross-node sync-safe by the deterministic-effects audit. */
   deterministic?: boolean
+  /** Not offered, for example a matrix effect. Shown only while it is the selected one. */
+  hidden?: boolean
 }
 
 export interface SpecialVarUiMeta {
