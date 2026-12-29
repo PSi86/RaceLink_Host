@@ -32,6 +32,7 @@ from typing import Any, Callable, Dict, List, Optional
 from .._user_paths import migrate_legacy_name, user_data_path
 from ..domain import fade
 from ..domain.flags import SCENE_FLAG_KEYS
+from ..domain.group_numbers import live_target
 
 logger = logging.getLogger(__name__)
 
@@ -300,6 +301,13 @@ def _canonical_group_ids(value: Any) -> List[int]:
     return sorted(ids)
 
 
+def _with_deleted_mark(raw: Dict[str, Any], canonical: Dict[str, Any]) -> Dict[str, Any]:
+    """Keep the note that the 0 in this target stands for a deleted group."""
+    if raw.get("deleted") and 0 in canonical["value"]:
+        canonical["deleted"] = True
+    return canonical
+
+
 def _canonical_target(raw: Any) -> Dict[str, Any]:
     """Validate an action target in the unified canonical shape.
 
@@ -325,7 +333,7 @@ def _canonical_target(raw: Any) -> Dict[str, Any]:
     if kind == "broadcast":
         return {"kind": "broadcast"}
     if kind == "groups":
-        return {"kind": "groups", "value": _canonical_group_ids(raw.get("value"))}
+        return _with_deleted_mark(raw, {"kind": "groups", "value": _canonical_group_ids(raw.get("value"))})
     if kind == "device":
         value = raw.get("value")
         if not isinstance(value, str):
@@ -770,6 +778,7 @@ def _canonical_fade_action(raw: Dict[str, Any]) -> Dict[str, Any]:
         if not target.get("value"):
             raise ValueError("Global Fade: choose at least one group")
         canonical["value"] = _canonical_group_ids(target["value"])
+        _with_deleted_mark(target, canonical)
 
     params = raw.get("params")
     if not isinstance(params, dict):
@@ -962,7 +971,7 @@ def _collapse_groups_target(target: Dict[str, Any],
     """
     if not isinstance(target, dict) or target.get("kind") != "groups":
         return target
-    value = target.get("value")
+    value = (live_target(target) or {}).get("value")
     if not isinstance(value, list) or not value:
         return target
     if known_set and set(value).issuperset(known_set):
@@ -1424,10 +1433,10 @@ class SceneService:
     def remap_group_ids(self, mapping: Dict[int, int]) -> int:
         """Apply an old→new groupId mapping to every scene action.
 
-        A deleted group is mapped to 0: its devices are in Unconfigured
-        now, and the scene action follows them. Covers the top-level target,
-        the offset_group container target, its child targets (recursive) and
-        the explicit per-group offsets.
+        A deleted group is mapped to 0 and the step is marked: it sends
+        nothing in its place (:func:`racelink.domain.group_numbers.live_target`).
+        Covers the top-level target, the offset_group container target, its
+        child targets (recursive) and the explicit per-group offsets.
 
         Identity mappings (``{1: 1, 2: 2}``) are no-ops: nothing is
         re-canonicalised and ``_fire_changed`` does not fire. Re-
@@ -1507,6 +1516,9 @@ def _map_target_groups_list(
     ``"groups"`` or ``"except"`` target. Dedupes (a mapping may collide
     two old ids onto the same new id; the dedup keeps the list valid).
 
+    A deleted group is mapped to 0. The target then says ``deleted``, unless
+    the operator had chosen 0 as well.
+
     Returns ``(new_target, changed)``; the target is a fresh dict only
     when ``changed`` is True.
     """
@@ -1526,6 +1538,8 @@ def _map_target_groups_list(
         return target, False
     new_target = dict(target)
     new_target["value"] = deduped
+    if 0 in deduped and 0 not in raw_value:
+        new_target["deleted"] = True
     return new_target, True
 
 

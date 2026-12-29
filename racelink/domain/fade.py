@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
 from .. import racelink_proto_auto as LP
+from .group_numbers import live_target
 from .offset_formula import evaluate_offset_ms
 
 LEVEL_PCT_MAX = 100
@@ -119,6 +120,7 @@ def scene_notes(
     now = 0.0
 
     def _hit(target: Mapping[str, Any], everyone: Set[int]) -> Set[int]:
+        target = live_target(target) or {}
         kind, value = target.get("kind"), target.get("value")
         if kind == "broadcast":
             return set(everyone)

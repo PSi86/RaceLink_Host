@@ -78,6 +78,12 @@ const targetGroupIds = computed<number[]>(() => {
 
 const targetIsBroadcast = computed(() => props.action.target?.kind === 'broadcast')
 
+/** The 0 in the list stands for a deleted group, see ``SceneTarget``. */
+const isDeletedGroup = (id: number) => {
+  const t = props.action.target
+  return id === 0 && t?.kind === 'groups' && Boolean(t.deleted)
+}
+
 // ---- formula --------------------------------------------------------
 const offset = computed<SceneOffsetConfig>({
   get: () => props.action.offset ?? { mode: 'linear', base_ms: 0, step_ms: 100 },
@@ -159,7 +165,7 @@ const previewGroupIds = computed<number[]>(() => {
     // Safe fallback: empty array → no preview rendered.
     return []
   }
-  return targetGroupIds.value
+  return targetGroupIds.value.filter((id) => !isDeletedGroup(id))
 })
 
 const preview = computed<{ id: number; ms: number }[]>(() =>
@@ -308,7 +314,7 @@ const offsetMsRange = computed(() => offsetCfg.value?.offset_ms ?? { min: 0, max
             <span class="text-[10px] uppercase tracking-wider text-muted-foreground">Group id</span>
             <span class="text-[10px] uppercase tracking-wider text-muted-foreground">Offset (ms)</span>
             <template v-for="entry in offset.values ?? []" :key="entry.id">
-              <span class="self-center text-xs tabular-nums">{{ entry.id }}</span>
+              <span class="self-center text-xs tabular-nums">{{ isDeletedGroup(entry.id) ? 'deleted' : entry.id }}</span>
               <input
                 type="number"
                 class="h-8 rounded-md border border-input bg-background px-2 text-xs"

@@ -112,11 +112,25 @@ const deviceOptions = computed(() => {
   }))
 })
 
+/** One of the chosen groups was deleted. A new choice drops the note. */
+const hasDeleted = computed(() => {
+  const t = target.value
+  return (t.kind === 'groups' || t.kind === 'except') && Boolean(t.deleted)
+})
+
 const currentGroupIds = computed<number[]>(() => {
   const t = target.value
   return (t.kind === 'groups' || t.kind === 'except') && Array.isArray(t.value)
-    ? t.value.map((v) => Number(v))
+    ? t.value.map((v) => Number(v)).filter((id) => id !== 0 || !hasDeleted.value)
     : []
+})
+
+const deletedNote = computed(() => {
+  if (!hasDeleted.value) return ''
+  if (target.value.kind === 'except') return 'A group chosen here was deleted.'
+  return currentGroupIds.value.length > 0
+    ? 'Another group chosen here was deleted.'
+    : 'The group was deleted, this step sends nothing. Choose another group or remove the step.'
 })
 
 const groupValue = computed<number | null>(() => currentGroupIds.value[0] ?? null)
@@ -168,6 +182,8 @@ const multiOpen = ref(false)
 const listKind = computed(() => (target.value.kind === 'except' ? 'except' : 'groups'))
 
 function setGroupList(ids: number[]) {
+  // Nothing chosen in place of a deleted group: that must not become "all".
+  if (ids.length === 0 && hasDeleted.value) return
   if (ids.length === 0 && !props.kinds) {
     // Empty list isn't a valid groups target — degrade to broadcast
     // rather than emit an invalid shape the canonical validator
@@ -213,6 +229,7 @@ function setGroupList(ids: number[]) {
       <Button type="button" size="sm" variant="ghost" @click="multiOpen = true">
         {{ groupExtraCount > 0 ? 'Edit list…' : 'Pick multiple…' }}
       </Button>
+      <p v-if="deletedNote" class="w-full text-xs text-warn">{{ deletedNote }}</p>
     </div>
 
     <div v-else-if="target.kind === 'device'" class="flex flex-wrap items-center gap-2">

@@ -760,8 +760,10 @@ export type SceneTargetKind = 'broadcast' | 'groups' | 'device' | 'except'
  *  exists for ``fade`` actions. */
 export type SceneTarget =
   | { kind: 'broadcast' }
-  | { kind: 'groups'; value: number[] }
-  | { kind: 'except'; value: number[] }
+  /** ``deleted``: the 0 in ``value`` stands for a deleted group, not for
+   *  "Unconfigured". Nothing is sent to it. */
+  | { kind: 'groups'; value: number[]; deleted?: boolean }
+  | { kind: 'except'; value: number[]; deleted?: boolean }
   | { kind: 'device'; value: string }
 
 /** User-intent flags, optionally overridden per action. ``null``

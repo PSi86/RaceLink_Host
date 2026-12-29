@@ -129,7 +129,7 @@ async function handleDelete(g: Group, ev: MouseEvent) {
   if (devCount > 0) {
     consequences.push(`${devCount} device${devCount === 1 ? '' : 's'} will move to "Unconfigured" (group 0).`)
   }
-  consequences.push('Scene actions that target this group will target "Unconfigured".')
+  consequences.push('Scene steps that target this group will send nothing.')
   consequences.push(
     `All other groups keep their number, ${g.id} stays free. To delete several groups or to close the gap, use "Manage groups".`,
   )

@@ -10,6 +10,9 @@ effects calculate the delay from it. So a number must not move on its own.
   its group was deleted would otherwise react to the new one.
 * Numbers change only when the operator applies a new layout
   (:func:`plan_layout`, :func:`apply_layout`).
+* A scene step whose group is deleted gets 0 in its place, and ``deleted`` in
+  its target says so (:func:`live_target`). Without the mark, 0 is a target the
+  operator has chosen: the nodes that are in no group.
 """
 
 from __future__ import annotations
@@ -17,7 +20,7 @@ from __future__ import annotations
 import json
 import zlib
 from dataclasses import dataclass, field
-from typing import Any, Iterable, Optional, Sequence
+from typing import Any, Iterable, Mapping, Optional, Sequence
 
 from .models import RL_DeviceGroup
 
@@ -46,6 +49,20 @@ def group_exists(groups: Sequence[Any], number: Any) -> bool:
     if gid == 0:
         return True
     return 0 < gid < len(groups) and not is_gap(groups[gid])
+
+
+def live_target(target: Any) -> Any:
+    """The target of a scene step without its deleted groups.
+
+    ``None`` when no group is left: such a step sends nothing. "All except a
+    deleted group" is everybody.
+    """
+    if not isinstance(target, Mapping) or not target.get("deleted"):
+        return target
+    value = [g for g in target.get("value") or () if g != 0]
+    if not value and target.get("kind") == "groups":
+        return None
+    return {"kind": target.get("kind"), "value": value}
 
 
 def check_group_name(name: Any) -> str:

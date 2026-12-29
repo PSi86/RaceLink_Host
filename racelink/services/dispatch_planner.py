@@ -59,6 +59,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
 
 from ..domain import fade
 from ..domain.flags import SCENE_FLAG_KEYS
+from ..domain.group_numbers import live_target
 from ..protocol.packets import (
     SYNC_FLAG_TRIGGER_ARMED,
     build_control_body,
@@ -114,6 +115,9 @@ class ActionDispatchPlan:
         return sum(op.body_bytes * op.packets for op in self.ops)
 
 
+#: What the page says about a step whose groups are all gone.
+GROUP_DELETED = "its group was deleted, nothing was sent"
+
 # Type aliases for the lookup callables.
 RlPresetLookup = Callable[[Any], Optional[Mapping[str, Any]]]
 DeviceLookup = Callable[[str], Optional[Any]]
@@ -136,7 +140,7 @@ def plan_action_dispatch(
     Returns an empty plan for ``delay`` (host-side wait — no wire
     traffic). Returns ``degraded=True`` with an ``error`` when a
     target cannot be resolved (e.g. ``target.kind == "device"`` for
-    a MAC the host has never seen).
+    a MAC the host has never seen, or a group that was deleted).
 
     ``force_offset_flag`` is set by the offset_group container
     recursion: when ``parent.offset.mode != "none"`` the container
@@ -148,6 +152,11 @@ def plan_action_dispatch(
     unmodified.
     """
     kind = action.get("kind")
+    target = live_target(action.get("target"))
+    if target is None and action.get("target") is not None:
+        return ActionDispatchPlan(kind=str(kind), degraded=True, error=GROUP_DELETED)
+    if target is not action.get("target"):
+        action = {**action, "target": target}
     if kind == KIND_DELAY:
         # No wire packets; the runner sleeps and the estimator
         # records the duration as wall-clock airtime.
@@ -315,6 +324,7 @@ def _plan_offset_group(
         kind=KIND_OFFSET_GROUP,
         ops=ops,
         degraded=any_degraded,
+        error=next((p.error for p in child_plans if p.degraded and p.error), None),
         detail=detail,
     )
 

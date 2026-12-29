@@ -552,12 +552,13 @@ class SceneRunnerService:
         self, *, index: int, kind: str, plan: ActionDispatchPlan, started: int,
     ) -> ActionResult:
         """Iterate ``plan.ops``, dispatch each via :meth:`_dispatch_op`,
-        AND-fold the booleans, build the ``ActionResult``. Degraded
-        plans short-circuit without sending. The offset_group
+        AND-fold the booleans, build the ``ActionResult``. A degraded
+        plan sends nothing, except for a container in which only some of
+        the children have no receiver: the others go out. The offset_group
         container's per-phase ``detail`` (``offset_packets`` map +
         ``children`` list) is rebuilt from the per-op results.
         """
-        if plan.degraded:
+        if plan.degraded and not any((op.detail or {}).get("phase") == "child" for op in plan.ops):
             return ActionResult(
                 index=index, kind=kind, ok=False,
                 error=plan.error or "degraded",
@@ -591,9 +592,11 @@ class SceneRunnerService:
             detail = _strip_runtime_only(dict(plan.detail or {}))
             error = None if all_ok else "send_failed"
 
+        incomplete = plan.degraded and all_ok
         return ActionResult(
-            index=index, kind=kind, ok=all_ok,
-            error=error,
+            index=index, kind=kind, ok=all_ok and not incomplete,
+            error=(plan.error or "degraded") if incomplete else error,
+            degraded=incomplete,
             duration_ms=self._clock_ms() - started,
             detail=detail,
         )
@@ -668,7 +671,10 @@ class SceneRunnerService:
         follow the scope. A fade nobody would see is degraded, like any other
         step without a receiver; one that a network missed has failed.
         """
-        op = plan_action_dispatch(action, **self._planner_inputs()).ops[0]
+        plan = plan_action_dispatch(action, **self._planner_inputs())
+        if plan.degraded:
+            return self._execute_plan(index=index, kind=KIND_FADE, plan=plan, started=started)
+        op = plan.ops[0]
         if not op.payload["only"] and self._broadcast_blocked(op):
             result = None
             error = "the networks of this scene do not exist any more"

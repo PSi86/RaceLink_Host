@@ -693,7 +693,7 @@ const itemKey = (row: LayoutRow) => row.key
               <span class="font-medium">Update the scenes</span>
               <span class="block text-xs text-muted-foreground">
                 Recommended. Scenes keep targeting the same groups, and
-                "Unconfigured" in place of a deleted one. Uncheck only if the
+                nothing is sent for a deleted one. Uncheck only if the
                 scenes shall keep the numbers and target whichever group has
                 them then.
               </span>

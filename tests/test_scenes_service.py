@@ -805,7 +805,7 @@ class SceneServicePersistenceTests(unittest.TestCase):
 
 class DeleteAndCloseGapTests(unittest.TestCase):
     """Scenes follow when a group is deleted and the gap is closed in one step:
-    the deleted number becomes 0 (Unconfigured), higher ones move down."""
+    the deleted number becomes 0 with a note, higher ones move down."""
 
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -832,7 +832,7 @@ class DeleteAndCloseGapTests(unittest.TestCase):
         changed = self._delete_and_close_gap(3)
         self.assertEqual(changed, 1)
         self.assertEqual(self.svc.list()[0]["actions"][0]["target"],
-                         {"kind": "groups", "value": [0]})
+                         {"kind": "groups", "value": [0], "deleted": True})
 
     def test_lower_indexed_target_stays_unchanged(self):
         self.svc.create(label="A", actions=[_rl_preset_action(group_id=1)])
@@ -859,7 +859,7 @@ class DeleteAndCloseGapTests(unittest.TestCase):
         # groups list is canonicalised (sorted) by the validator after the
         # renumber pass.
         self.assertEqual(scene["actions"][0]["target"],
-                         {"kind": "groups", "value": [0, 1, 4]})
+                         {"kind": "groups", "value": [0, 1, 4], "deleted": True})
 
     def test_offset_group_groups_list_dedupes_after_collapse(self):
         """If ``deleted_gid == 1`` and the list is ``[0, 1, 2]``, the
@@ -919,7 +919,7 @@ class DeleteAndCloseGapTests(unittest.TestCase):
         # Both the parent groups list and the child target are rewritten;
         # the parent list is canonicalised to sorted.
         self.assertEqual(scene["actions"][0]["target"],
-                         {"kind": "groups", "value": [0, 4]})
+                         {"kind": "groups", "value": [0, 4], "deleted": True})
         self.assertEqual(scene["actions"][0]["actions"][0]["target"],
                          {"kind": "groups", "value": [4]})
 

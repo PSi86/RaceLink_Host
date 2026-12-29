@@ -50,6 +50,8 @@ from __future__ import annotations
 import logging
 from typing import Any, Iterable, Mapping, Optional, Tuple
 
+from ..domain.group_numbers import live_target
+
 logger = logging.getLogger(__name__)
 
 
@@ -153,6 +155,7 @@ def _network_ids_for_target(
     the historical fleet-wide meaning. ``groups`` / ``device`` targets
     resolve to their own networks regardless of the parent.
     """
+    target = live_target(target)
     if not isinstance(target, Mapping):
         return ()
     kind = target.get("kind")
