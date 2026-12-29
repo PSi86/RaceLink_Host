@@ -19,7 +19,7 @@ from racelink.domain import (
     reclaim_numbers,
     state_scope,
 )
-from racelink.domain.node_config import OPT_FORGET_MASTER
+from racelink.domain.node_config import MAC_FILTER_BIT, OPT_FORGET_MASTER
 from racelink.domain.rf_channels import refresh_channel_id
 from racelink.services import (
     ConfigService,
@@ -1875,6 +1875,8 @@ class RaceLink_Host:
                 OPT_FORGET_MASTER, data0=1, recv3=mac_last3_from_hex(targetDevice.addr),
                 wait_for_ack=True, on_wait=on_wait,
             ):
+                if int(targetDevice.configByte) & MAC_FILTER_BIT:
+                    targetDevice.mark_offline("Released from its gateway")
                 return
             # Paired and without a group it would react to nothing, and no
             # search of another gateway would find it. The group pairs it again

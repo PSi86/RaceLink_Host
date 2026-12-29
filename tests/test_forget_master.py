@@ -89,6 +89,15 @@ class ForgetMasterTests(StableGroupNumbers):
                 # The host keeps the group, and says that the node is not in it.
                 self.assertEqual((dev.groupId, dev.group_pending), (5, True))
 
+    def test_it_is_not_shown_as_online(self):
+        """With the MAC filter on it does not answer any more. Without it, it does."""
+        self.attach({NODE_1: 5, NODE_2: 5})
+        for mac, filter_on in ((NODE_1, 1), (NODE_2, 0)):
+            dev = self.device(mac, 5)
+            dev.configByte = filter_on
+            self.forget(mac)
+            self.assertEqual(dev.link_online, not filter_on)
+
     def test_the_next_gateway_gives_it_its_group_back(self):
         dev = self.device(NODE_1, 5)
         radio = self.attach({NODE_1: 5})
