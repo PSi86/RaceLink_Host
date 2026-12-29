@@ -1105,6 +1105,17 @@ class SceneService:
             self._next_id = 0
             return []
 
+        out = self._read_scenes(raw_scenes)
+        first_free = max((scene["id"] for scene in out), default=-1) + 1
+        persisted_next = data.get("next_id")
+        if isinstance(persisted_next, int) and persisted_next > first_free:
+            self._next_id = persisted_next
+        else:
+            self._next_id = first_free
+        return out
+
+    @staticmethod
+    def _read_scenes(raw_scenes: List[Any]) -> List[dict]:
         out: List[dict] = []
         used_ids: set[int] = set()
         for index, entry in enumerate(raw_scenes):
@@ -1154,12 +1165,6 @@ class SceneService:
                 # keys.
                 "network_scope": _canonical_network_scope(entry.get("network_scope")),
             })
-
-        persisted_next = data.get("next_id")
-        if isinstance(persisted_next, int) and persisted_next > (max(used_ids) if used_ids else -1):
-            self._next_id = persisted_next
-        else:
-            self._next_id = (max(used_ids) + 1) if used_ids else 0
         return out
 
     def _keep_copy_without_fades(self, scenes: List[dict]) -> None:
@@ -1241,6 +1246,28 @@ class SceneService:
                 if int(scene.get("id", -1)) == sid:
                     return _clone_scene(scene)
             return None
+
+    # ---- snapshots of the whole configuration -----------------------------
+
+    def export_all(self) -> dict:
+        """All scenes as they are, for a snapshot."""
+        return {"schema_version": SCHEMA_VERSION, "scenes": self.list()}
+
+    def import_all(self, exported: dict) -> None:
+        """Put the scenes of :meth:`export_all` in place of all present ones.
+
+        They keep their keys and ids, so event actions in RotorHazard find
+        them again. New ids go on after the highest one ever given out.
+        """
+        scenes = self._read_scenes(list(exported.get("scenes") or []))
+        with self._lock:
+            self._items()  # ensure _next_id is seeded
+            self._next_id = max(
+                [int(self._next_id or 0), *(scene["id"] + 1 for scene in scenes)]
+            )
+            self._write_atomic(scenes)
+            self._invalidate()
+        self._fire_changed()
 
     # ---- mutation helpers -----------------------------------------------
 

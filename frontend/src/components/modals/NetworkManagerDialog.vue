@@ -429,7 +429,8 @@ interface BackupMeta {
   host_version?: string
   schema_version?: number
   compatible?: boolean
-  counts?: { devices: number; groups: number; networks: number }
+  /** ``scenes`` is missing in snapshots of older hosts, which had none. */
+  counts?: { devices: number; groups: number; networks: number; scenes?: number }
   error?: string
 }
 
@@ -471,10 +472,13 @@ async function onCreateBackup() {
 }
 
 async function onRestoreBackup(meta: BackupMeta) {
+  const withScenes = meta.counts?.scenes !== undefined
   const ok = await confirm.confirm(
-    `Replaces every device, group and network with the snapshot from `
-    + `${formatBackupTs(meta.created_ts)}. The current configuration is `
-    + `saved as a new snapshot first, so this is reversible.`,
+    `Replaces every device, group${withScenes ? ', network and scene' : ' and network'} `
+    + `with the snapshot from ${formatBackupTs(meta.created_ts)}. The current `
+    + 'configuration is saved as a new snapshot first, so this is reversible.'
+    + (withScenes ? '' : ' This snapshot has no scenes. The current ones stay '
+      + 'and may address other groups than before. Check them afterwards.'),
     { title: 'Restore this configuration?', okLabel: 'Restore' },
   )
   if (!ok) return
@@ -519,7 +523,7 @@ async function onDeleteBackup(meta: BackupMeta) {
 
 async function onClearConfig() {
   const ok = await confirm.confirm(
-    'Every device, group and network is removed and you start with a '
+    'Every device, group, network and scene is removed and you start with a '
     + 'single default network — the same state a fresh install boots '
     + 'with. The current configuration is saved as a snapshot first, so '
     + 'you can come back to it. Attached gateways will need re-assigning.',
@@ -980,7 +984,8 @@ function close() {
             </Button>
           </div>
           <p class="mt-2 text-muted-foreground">
-            A snapshot holds every device, group and network. Restoring and
+            A snapshot holds every device, group, network and scene. RL presets
+            are not part of it, all configurations share them. Restoring and
             clearing both save the outgoing configuration first, so neither
             is a one-way door.
           </p>
@@ -996,7 +1001,8 @@ function close() {
                 <span v-if="b.label" class="ml-1 text-muted-foreground">· {{ b.label }}</span>
                 <span v-if="b.counts" class="ml-1 text-muted-foreground">
                   · {{ b.counts.devices }} devices, {{ b.counts.groups }} groups,
-                  {{ b.counts.networks }} networks
+                  {{ b.counts.networks }} networks,
+                  {{ b.counts.scenes === undefined ? 'no scenes stored' : `${b.counts.scenes} scenes` }}
                 </span>
                 <span v-if="b.host_version" class="ml-1 font-mono text-muted-foreground">
                   · v{{ b.host_version }}

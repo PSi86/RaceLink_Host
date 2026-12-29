@@ -1476,7 +1476,7 @@ def register_api_routes(bp, ctx):
 
     @bp.route("/api/state/backups", methods=["GET"])
     def api_state_backups_list():
-        """Snapshots of the combined device/group/network configuration,
+        """Snapshots of the configuration (devices, groups, networks, scenes),
         newest first. Each row carries the schema + host version it was
         written with and a ``compatible`` flag (false only when the backup
         is *newer* than this build)."""
@@ -1532,7 +1532,7 @@ def register_api_routes(bp, ctx):
         """Back up the current configuration, then start an empty one.
 
         The result is the state a fresh install boots with: no devices,
-        no groups, one default network. Every attached gateway therefore
+        no groups, no scenes, one default network. Every attached gateway therefore
         comes back UNBOUND and can be assigned from the wizard.
         Body: ``{"label"?: str}`` names the automatic backup.
         """

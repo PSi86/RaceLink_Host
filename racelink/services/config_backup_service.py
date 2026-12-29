@@ -1,6 +1,6 @@
-"""Versioned snapshots of the combined host state (devices + groups +
-networks) so an operator can start a fresh configuration without losing
-the old one.
+"""Versioned snapshots of the configuration (devices, groups, networks and
+scenes) so an operator can start a fresh configuration without losing the old
+one.
 
 Why this exists: the persisted state is a single option blob
 (``rl_state_v1``). Any workflow that wants to hand the host a clean slate
@@ -12,6 +12,12 @@ blob back into ``rl_state_v1`` and calls the controller's normal
 ``load_from_db()``. That path already owns schema migration, the legacy
 key rescue, and every per-record compatibility shim; re-implementing any
 of it here would be a second, silently diverging loader.
+
+The scenes belong to it because they address groups by number. Without them a
+snapshot from before a renumbering would leave scenes that address other groups
+than they were made for. RL presets are not part of it: they contain no group,
+and all configurations use the same ones. A snapshot without scenes, from an
+older host, leaves the present scenes alone.
 
 Compatibility model (matches the schema chain in
 :mod:`racelink.state.migrations`):
@@ -44,6 +50,7 @@ from .._version import VERSION as HOST_VERSION
 from ..domain import state_scope
 from ..domain.group_numbers import is_gap
 from ..state.persistence import CURRENT_SCHEMA_VERSION, dump_state
+from .scenes_service import SCHEMA_VERSION as SCENES_SCHEMA_VERSION
 
 logger = logging.getLogger(__name__)
 
@@ -54,6 +61,10 @@ BACKUP_FORMAT = 1
 _BACKUP_DIRNAME = "rl_state_backups"
 _ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 _STATE_OPTION_KEY = "rl_state_v1"
+
+
+def _scenes_schema(envelope: dict) -> int:
+    return int((envelope.get("scenes") or {}).get("schema_version") or 0)
 
 
 class ConfigBackupError(Exception):
@@ -77,6 +88,10 @@ class ConfigBackupService:
             # URL segment.
             raise ConfigBackupError(f"invalid backup id {backup_id!r}")
         return os.path.join(self.backup_dir(), f"{backup_id}.json")
+
+    @property
+    def _scenes(self):
+        return getattr(self.controller, "scenes_service", None)
 
     # ---- create --------------------------------------------------------
 
@@ -113,6 +128,9 @@ class ConfigBackupService:
             },
             "state": state_blob,
         }
+        if self._scenes is not None:
+            envelope["scenes"] = self._scenes.export_all()
+            envelope["counts"]["scenes"] = len(envelope["scenes"]["scenes"])
         tmp = path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(envelope, fh, ensure_ascii=True)
@@ -127,10 +145,11 @@ class ConfigBackupService:
 
     @staticmethod
     def _metadata(envelope: dict) -> dict:
-        """Envelope minus the state blob — what listings return."""
-        meta = {k: v for k, v in envelope.items() if k != "state"}
+        """Envelope minus the contents — what listings return."""
+        meta = {k: v for k, v in envelope.items() if k not in ("state", "scenes")}
         meta["compatible"] = (
             int(envelope.get("schema_version") or 0) <= CURRENT_SCHEMA_VERSION
+            and _scenes_schema(envelope) <= SCENES_SCHEMA_VERSION
         )
         meta["host_schema_version"] = CURRENT_SCHEMA_VERSION
         meta["host_version"] = envelope.get("host_version")
@@ -203,6 +222,13 @@ class ConfigBackupService:
                 f"the next save. Update the host, or pass force to accept "
                 f"that loss."
             )
+        if _scenes_schema(envelope) > SCENES_SCHEMA_VERSION and not force:
+            raise ConfigBackupError(
+                f"the scenes in backup {backup_id!r} were written by a newer host "
+                f"({envelope.get('host_version') or '?'}). Restoring them here "
+                f"would drop the steps this build does not know. Update the "
+                f"host, or pass force to accept that loss."
+            )
 
         # Safety net: the restore replaces the live configuration, so keep
         # the outgoing one. Operators reach for restore precisely when they
@@ -212,6 +238,8 @@ class ConfigBackupService:
         )
 
         self._swap_state(state_blob, why=f"restore {backup_id}")
+        if self._scenes is not None and "scenes" in envelope:
+            self._scenes.import_all(envelope["scenes"])
         return {
             "ok": True,
             "restored": self._metadata(envelope),
@@ -232,6 +260,8 @@ class ConfigBackupService:
         )
         empty = dump_state([], [], [], schema_version=1)
         self._swap_state(empty, why="clear")
+        if self._scenes is not None:
+            self._scenes.import_all({"scenes": []})
         return {"ok": True, "backup": pre}
 
     def _swap_state(self, state_blob: str, *, why: str) -> None:
