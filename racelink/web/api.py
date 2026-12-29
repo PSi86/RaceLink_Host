@@ -25,6 +25,17 @@ from ..domain import (
 )
 from ..domain import fade
 from ..domain.flags import USER_FLAG_DEFS
+from ..domain.group_numbers import (
+    GroupLayoutError,
+    append_group,
+    apply_layout,
+    check_group_name,
+    group_exists,
+    is_gap,
+    layout_revision,
+    plan_delete,
+    plan_layout,
+)
 from ..domain.indicators import DEFAULT_INDICATE_DURATION_SEC, IndicatorType
 from ..domain.network_boundary import (
     NetworkBoundaryViolation,
@@ -36,6 +47,7 @@ from ..domain.network_boundary import (
 from ..domain.node_config import serialize_node_config_schema
 from ..services.config_backup_service import ConfigBackupError
 from ..services import OTAWorkflowService, SpecialsService
+from ..services.group_change_gate import CHANGE_REFUSED
 from ..services.scene_cost_estimator import estimate_scene, lora_parameters
 from ..services.scenes_service import (
     GROUP_ID_MAX,
@@ -101,8 +113,8 @@ def _apply_device_meta_updates(
     send entirely. A node starts without a group, and the host sends it
     the stored one when it reports that
     (``gateway_service._restore_known_device_group``). A node that was
-    only out of reach keeps its old group until "Re-sync group config".
-    Skipping eliminates the 8 s per-offline-device wait
+    only out of reach gets it when it answers the next status query
+    (``RL_Device.group_pending``). Skipping eliminates the 8 s per-offline-device wait
     that the operator used to stare at with no UI feedback.
 
     ``progress_cb(index, total, mac, stage, message)`` is invoked
@@ -155,7 +167,7 @@ def _apply_device_meta_updates(
                 old_gid = int(getattr(dev, "groupId", 0) or 0)
             except (TypeError, ValueError):
                 old_gid = 0
-            dev.groupId = int(new_group)
+            dev.move_to_group(int(new_group))
             # Re-grouping is the operator acknowledging the relocation, so
             # the "it left its old group" note has served its purpose.
             dev.network_change_note = None
@@ -231,9 +243,9 @@ def _iterate_force_groups(
 
     ``skip_offline`` (default ``False``): when ``True``, devices
     whose ``link_online`` flag is False are skipped entirely. They get
-    their group when they report that they have none
-    (:meth:`GatewayService._restore_known_device_group`), which is after
-    a restart. Default is ``False`` — re-sync's operator semantic
+    their group after a restart, or, if it was changed while they were out
+    of reach, when they answer the next status query
+    (:meth:`GatewayService._restore_known_device_group`). Default is ``False`` — re-sync's operator semantic
     is "push to *all* devices, including the flaky ones"; the
     bulk-set sibling defaults to skip-offline because that
     operator semantic is "I'm reorganising; the offline ones
@@ -253,7 +265,7 @@ def _iterate_force_groups(
     """
     with ctx.rl_lock:
         devices_snapshot = list(ctx.rl_instance.device_repository.list())
-        num_groups = len(ctx.rl_instance.group_repository.list())
+        groups = list(ctx.rl_instance.group_repository.list())
     total = len(devices_snapshot)
     changed = 0
     skipped_offline = 0
@@ -266,8 +278,8 @@ def _iterate_force_groups(
                 f"Re-sync {addr} → group {int(getattr(dev, 'groupId', 0) or 0)}",
             )
         with ctx.rl_lock:
-            if sanity_check and int(getattr(dev, "groupId", 0) or 0) >= num_groups:
-                dev.groupId = 0
+            if sanity_check and not group_exists(groups, dev.groupId):
+                dev.move_to_group(0)
             was_online = bool(getattr(dev, "link_online", False))
         if skip_offline and not was_online:
             skipped_offline += 1
@@ -299,8 +311,41 @@ def _iterate_force_groups(
     }
 
 
+def _group_list(ctx) -> list:
+    """The live group list, to be changed under ``ctx.rl_lock``."""
+    return ctx.group_repo.list() if ctx.group_repo is not None else ctx.rl_grouplist
+
+
+def _transfer_groups(ctx, devices: list, *, progress_cb=None) -> dict:
+    """Tell each of ``devices`` its new group number.
+
+    A device that is switched off or out of reach is not waited for. It stays
+    marked (``group_pending``) and gets its number when it answers again.
+    Same result shape as :func:`_iterate_force_groups`.
+    """
+    outcome = {"changed": 0, "skipped_offline": 0, "timed_out": 0, "total": len(devices)}
+    for index, dev in enumerate(devices, start=1):
+        gid = int(dev.groupId)
+        if progress_cb:
+            progress_cb(index, len(devices), dev.addr, "GROUPS", f"{dev.name} → group {gid}")
+        if not getattr(dev, "link_online", False):
+            outcome["skipped_offline"] += 1
+            continue
+        try:
+            ok = ctx.rl_instance.setNodeGroupId(dev)
+        except Exception:
+            # swallow-ok: the other devices still need theirs, and this one
+            # stays marked.
+            logger.warning("setNodeGroupId failed for %s", dev.addr, exc_info=True)
+            ok = False
+        outcome["changed" if ok else "timed_out"] += 1
+    return outcome
+
+
 def _prepare_discover_target(ctx, *, target_gid, new_group_name):
     """Create a group if requested and return ``(target_gid, created_gid)``.
+
+    Raises :class:`GroupLayoutError` for a name or a target that cannot be.
 
     Extracted from ``api_discover`` (plan P2-4) so the locking+group-creation
     logic can be unit-tested without a Flask request context.
@@ -314,14 +359,10 @@ def _prepare_discover_target(ctx, *, target_gid, new_group_name):
     with ctx.rl_lock:
         if new_group_name:
             group = ctx.RL_DeviceGroup(
-                str(new_group_name), static_group=0, dev_type=0,
+                check_group_name(new_group_name), static_group=0, dev_type=0,
                 network_id=None,
             )
-            if ctx.group_repo is not None:
-                created_gid = ctx.group_repo.append(group)
-            else:
-                ctx.rl_grouplist.append(group)
-                created_gid = len(ctx.rl_grouplist) - 1
+            created_gid = append_group(_group_list(ctx), group)
             ctx.log(f"RaceLink: Created group '{new_group_name}' (id={created_gid})")
         # A freshly-created group is the explicit destination for the
         # discovered devices and takes precedence over the "Add discovered
@@ -331,6 +372,8 @@ def _prepare_discover_target(ctx, *, target_gid, new_group_name):
         # dropped into the selector's group (e.g. Unconfigured) instead.
         if created_gid is not None:
             target_gid = created_gid
+        elif target_gid is not None and not group_exists(_group_list(ctx), target_gid):
+            raise GroupLayoutError(f"unknown group {target_gid}")
     return target_gid, created_gid
 
 
@@ -479,8 +522,11 @@ def register_api_routes(bp, ctx):
                 "network_id": None,
                 "lap_pct": None,
             }]
-            for gid, group in enumerate(ctx.groups()):
+            groups = list(ctx.groups())
+            for gid, group in enumerate(groups):
                 name = getattr(group, "name", f"Group {gid}")
+                if is_gap(group):
+                    continue
                 if str(name).strip().lower() in {"unconfigured", "all wled nodes", "all wled devices"}:
                     continue
                 rows.append({
@@ -495,7 +541,18 @@ def register_api_routes(bp, ctx):
                     ),
                     "lap_pct": getattr(group, "lap_pct", None),
                 })
-        return jsonify({"ok": True, "groups": rows})
+        return jsonify({
+            "ok": True,
+            "groups": rows,
+            # For "Manage groups": numbers that are missing in ``groups`` are
+            # free, except the ones a static group keeps.
+            "slots": len(groups),
+            "reserved": [
+                gid for gid, g in enumerate(groups)
+                if gid and getattr(g, "static_group", 0)
+            ],
+            "revision": layout_revision(groups),
+        })
 
     @bp.route("/api/master", methods=["GET"])
     def api_master():
@@ -1206,7 +1263,7 @@ def register_api_routes(bp, ctx):
             groups_list = list(ctx.rl_instance.group_repository.list() or ())
             unknown: list = [
                 gid for gid in clean_gids
-                if not (0 <= gid < len(groups_list))
+                if gid >= len(groups_list) or is_gap(groups_list[gid])
             ]
             if unknown:
                 return jsonify({
@@ -1970,11 +2027,14 @@ def register_api_routes(bp, ctx):
             return ctx.tasks.busy_response()
 
         body = request.get_json(silent=True) or {}
-        target_gid, created_gid = _prepare_discover_target(
-            ctx,
-            target_gid=body.get("targetGroupId", None),
-            new_group_name=body.get("newGroupName", None),
-        )
+        try:
+            target_gid, created_gid = _prepare_discover_target(
+                ctx,
+                target_gid=body.get("targetGroupId", None),
+                new_group_name=body.get("newGroupName", None),
+            )
+        except GroupLayoutError as ex:
+            return jsonify({"ok": False, "error": str(ex)}), 400
 
         # ``discoveryGroup`` is the *filter* used in the OPC_DEVICES wire
         # body — independent of ``targetGroupId`` which is the
@@ -2184,6 +2244,8 @@ def register_api_routes(bp, ctx):
             except (TypeError, ValueError):
                 target_group_id = -1
             groups_list = ctx.groups()
+            if not group_exists(groups_list, target_group_id):
+                return jsonify({"ok": False, "error": f"unknown group {new_group}"}), 400
             target_group = (
                 groups_list[target_group_id]
                 if 0 <= target_group_id < len(groups_list)
@@ -2257,7 +2319,7 @@ def register_api_routes(bp, ctx):
             return ctx.tasks.busy_response()
         return jsonify({"ok": True, "task": task})
 
-    def _save_groups_quietly(what: str) -> None:
+    def _save_groups_quietly(what: str, scopes=None) -> None:
         """Persist groups state, logging traceback on failure.
 
         Pre-sweep this was three identical ``try: save_to_db; except
@@ -2268,7 +2330,7 @@ def register_api_routes(bp, ctx):
         """
         try:
             ctx.rl_instance.save_to_db(
-                {"manual": True}, scopes={state_scope.GROUPS}
+                {"manual": True}, scopes=scopes or {state_scope.GROUPS}
             )
         except Exception:
             logger.warning(
@@ -2278,10 +2340,11 @@ def register_api_routes(bp, ctx):
     @bp.route("/api/groups/create", methods=["POST"])
     def api_groups_create():
         body = request.get_json(silent=True) or {}
-        name = str(body.get("name", "")).strip()
         dev_type = int(body.get("dev_type", body.get("device_type", 0)) or 0)
-        if not name:
-            return jsonify({"ok": False, "error": "name required"}), 400
+        try:
+            name = check_group_name(body.get("name", ""))
+        except GroupLayoutError as ex:
+            return jsonify({"ok": False, "error": str(ex)}), 400
         # A new group is network-agnostic: it carries no RF/Ethernet
         # binding (``network_id=None``) until a device joins it. The first
         # member decides the group's network — and therefore its kind —
@@ -2295,11 +2358,10 @@ def register_api_routes(bp, ctx):
                 name, static_group=0, dev_type=dev_type,
                 network_id=None,
             )
-            if ctx.group_repo is not None:
-                gid = ctx.group_repo.append(new_group)
-            else:
-                ctx.rl_grouplist.append(new_group)
-                gid = len(ctx.rl_grouplist) - 1
+            try:
+                gid = append_group(ctx.groups(), new_group)
+            except GroupLayoutError as ex:
+                return jsonify({"ok": False, "error": str(ex)}), 400
             _save_groups_quietly("create")
         _sse_refresh(ctx, {state_scope.GROUPS})
         return jsonify({"ok": True, "id": gid})
@@ -2315,8 +2377,12 @@ def register_api_routes(bp, ctx):
         except RequestParseError as ex:
             return jsonify({"ok": False, "error": str(ex)}), 400
         name = str(body.get("name", "")).strip()
+        try:
+            name = check_group_name(name) if name else ""
+        except GroupLayoutError as ex:
+            return jsonify({"ok": False, "error": str(ex)}), 400
         with ctx.rl_lock:
-            if gid < 0 or gid >= len(ctx.groups()):
+            if gid < 0 or gid >= len(ctx.groups()) or is_gap(ctx.groups()[gid]):
                 return jsonify({"ok": False, "error": "invalid group id"}), 400
             group = ctx.groups()[gid]
             if getattr(group, "static_group", 0):
@@ -2351,7 +2417,8 @@ def register_api_routes(bp, ctx):
                     return jsonify({
                         "ok": False, "error": f"invalid position for group {key!r}",
                     }), 400
-                if not 0 <= gid < len(groups_list) or getattr(groups_list[gid], "static_group", 0):
+                if not 0 <= gid < len(groups_list) or is_gap(groups_list[gid]) \
+                        or getattr(groups_list[gid], "static_group", 0):
                     return jsonify({"ok": False, "error": f"invalid group id {gid}"}), 400
                 if pct is not None and not 0 <= pct < 100:
                     return jsonify({
@@ -2365,200 +2432,188 @@ def register_api_routes(bp, ctx):
         _sse_refresh(ctx, {state_scope.GROUPS})
         return jsonify({"ok": True})
 
+    def _change_group_numbers(make_plan, *, carry_references: bool, what: str):
+        """Apply a new layout of the groups and tell the nodes concerned.
+
+        ``make_plan(groups)`` returns the :class:`LayoutPlan`. Returns
+        ``(payload, None)``, or ``(None, response)`` when nothing was changed.
+
+        Everything on the host changes in one step: groups, devices and scenes.
+        The nodes follow in a task. Until it has finished no scene starts, and
+        while a scene runs nothing is changed.
+        """
+        if ctx.tasks.is_running():
+            return None, ctx.tasks.busy_response()
+        gate = getattr(ctx.rl_instance, "group_change_gate", None)
+        if gate is not None and not gate.begin_change():
+            return None, (jsonify({"ok": False, "error": CHANGE_REFUSED}), 409)
+
+        task = None
+        try:
+            with ctx.rl_lock:
+                try:
+                    plan = make_plan(ctx.groups())
+                except GroupLayoutError as ex:
+                    return None, (jsonify({"ok": False, "error": str(ex)}), 400)
+                # The scenes first: writing their file can fail, and then
+                # nothing has changed yet.
+                scenes_changed = 0
+                if carry_references and scenes_service is not None:
+                    try:
+                        scenes_changed = scenes_service.remap_group_ids(plan.mapping)
+                    except Exception as ex:
+                        logger.warning("groups.%s: updating the scenes failed", what, exc_info=True)
+                        return None, (jsonify({
+                            "ok": False,
+                            "error": f"The scenes could not be saved, nothing was changed: {ex}",
+                        }), 500)
+                affected = apply_layout(ctx.groups(), ctx.devices(), plan)
+                _save_groups_quietly(what)
+            online = [d for d in affected if getattr(d, "link_online", False)]
+
+            scopes = {state_scope.GROUPS, state_scope.DEVICE_MEMBERSHIP}
+            if scenes_changed:
+                scopes.add(state_scope.SCENES)
+            _sse_refresh(ctx, scopes)
+
+            if online:
+                task = _start_group_transfer(affected, gate)
+        finally:
+            # The task opens the gate when it has finished.
+            if gate is not None and task is None:
+                gate.end_change()
+        return {
+            "ok": True,
+            # JSON object keys must be strings.
+            "mapping": {str(old): new for old, new in sorted(plan.mapping.items())},
+            "deleted": plan.deleted,
+            "scenes_changed": scenes_changed,
+            "devices_changed": len(affected),
+            "devices_offline": len(affected) - len(online),
+            "task": task,
+        }, None
+
+    def _start_group_transfer(devices: list, gate):
+        ensure_hooked = getattr(ctx.sse, "ensure_transport_hooked", None)
+        if ensure_hooked is not None:
+            ensure_hooked(ctx.rl_instance)
+
+        def _progress(index, total, mac, stage, message):
+            ctx.tasks.update(meta={
+                "stage": stage, "index": index, "total": total,
+                "addr": mac, "message": message,
+            })
+
+        def _runner():
+            try:
+                outcome = _transfer_groups(ctx, devices, progress_cb=_progress)
+                _save_groups_quietly("transfer", scopes={state_scope.NONE})
+                return outcome
+            finally:
+                if gate is not None:
+                    gate.end_change()
+
+        n = len(devices)
+        # ``None`` when another task has started in this very moment. The
+        # devices are marked, so they get their number when they answer next.
+        return ctx.tasks.start("transfer_groups", _runner, meta={
+            "stage": "INIT", "index": 0, "total": n, "addr": None,
+            "message": f"Sending {n} group number{'s' if n != 1 else ''}…",
+        })
+
     @bp.route("/api/groups/resort", methods=["POST"])
     def api_groups_resort():
-        """Re-order user groups.
+        """Give the groups new numbers, and delete groups along the way.
 
-        Body: ``{order: [<group_id>, ...], carry_scene_references: bool}``.
-        The ``order`` list contains every current group id exactly once,
-        in the desired new sequence. Group 0 (Unconfigured) and any
-        static group keep their existing index — the dialog enforces
-        this client-side and the route rejects any payload that moves
-        them.
+        Body::
 
-        Behaviour:
-        * The group repository is reordered.
-        * Every device's ``groupId`` is rewritten through the
-          ``{old_gid: new_gid}`` mapping so the host's view of "which
-          group is each device in" tracks the new ids.
-        * When ``carry_scene_references`` is true (default), the same
-          mapping is applied to every scene's group references via
-          :meth:`SceneService.remap_group_ids` — operator intent
-          ("scene targets the same physical group") is preserved.
-        * When false, scene group ids stay numerically frozen, which
-          means they now target whatever group ended up in those
-          slots. Operator-footgun by design.
+            {order: [<group_id> | null, ...], delete: [<group_id>, ...],
+             carry_scene_references: bool, revision: "<from /api/groups>"}
+
+        ``order[n]`` is the present number of the group that gets number
+        ``n``; ``null`` leaves ``n`` free. Every group appears exactly once,
+        in ``order`` or in ``delete``. Group 0 (Unconfigured) and static
+        groups keep their number and may be left out. An ``order`` without
+        ``null`` closes all gaps.
+
+        * Every device's ``groupId`` follows its group; the devices of a
+          deleted group go to Unconfigured.
+        * With ``carry_scene_references`` (default) the scenes follow too.
+          Without it they keep their numbers and address whichever group
+          has them now.
+        * The devices that are switched on get their new number in a task
+          (``task`` in the response, ``null`` if there is nobody to tell).
+
+        ``revision`` is optional. If the groups have changed since, the
+        request is refused with 409 instead of moving the wrong ones.
         """
         body = request.get_json(silent=True) or {}
-        raw_order = body.get("order")
-        carry_refs = bool(body.get("carry_scene_references", True))
-
-        if not isinstance(raw_order, list):
+        order = body.get("order")
+        delete = body.get("delete") or []
+        if not isinstance(order, list) or not isinstance(delete, list):
             return jsonify({
-                "ok": False, "error": "order must be a list of group ids",
+                "ok": False, "error": "order and delete must be lists of group ids",
             }), 400
-        try:
-            new_order = [int(g) for g in raw_order]
-        except (TypeError, ValueError):
+        if any(isinstance(g, bool) or not isinstance(g, (int, type(None))) for g in order) \
+                or any(isinstance(g, bool) or not isinstance(g, int) for g in delete):
             return jsonify({
-                "ok": False, "error": "order entries must be integers",
+                "ok": False, "error": "order and delete entries must be integers",
             }), 400
+        stale = _groups_changed_meanwhile(body)
+        if stale is not None:
+            return stale
 
-        scenes_changed = 0
-        mapping: dict[int, int] = {}
+        payload, refused = _change_group_numbers(
+            lambda groups: plan_layout(groups, order, delete),
+            carry_references=bool(body.get("carry_scene_references", True)),
+            what="resort",
+        )
+        return refused if refused is not None else jsonify(payload)
+
+    def _groups_changed_meanwhile(body):
+        revision = body.get("revision")
+        if revision is None:
+            return None
         with ctx.rl_lock:
-            groups_list = ctx.groups()
-            current_ids = list(range(len(groups_list)))
-            if sorted(new_order) != current_ids:
-                return jsonify({
-                    "ok": False,
-                    "error": "order must be a permutation of all current group ids",
-                }), 400
-
-            # Group 0 (Unconfigured) is the anchor; any static group
-            # must keep its index too.
-            for new_idx, old_gid in enumerate(new_order):
-                old_group = groups_list[old_gid]
-                if old_gid == 0 and new_idx != 0:
-                    return jsonify({
-                        "ok": False,
-                        "error": "group 0 (Unconfigured) must stay at the top",
-                    }), 400
-                if getattr(old_group, "static_group", 0) and new_idx != old_gid:
-                    return jsonify({
-                        "ok": False,
-                        "error": f"static group {old_gid} cannot be moved",
-                    }), 400
-
-            mapping = {old_gid: new_idx for new_idx, old_gid in enumerate(new_order)}
-            if all(old == new for old, new in mapping.items()):
-                # Identity permutation — nothing to do. Return success
-                # without re-broadcasting SSE so the operator-facing
-                # event stream stays calm.
-                return jsonify({"ok": True, "scenes_changed": 0, "mapping": {}})
-
-            new_groups = [groups_list[old_gid] for old_gid in new_order]
-            if ctx.group_repo is not None:
-                ctx.group_repo.replace_all(new_groups)
-            else:
-                ctx.rl_grouplist[:] = new_groups
-
-            for device in ctx.devices():
-                try:
-                    cur = int(getattr(device, "groupId", 0) or 0)
-                except (TypeError, ValueError):
-                    continue
-                new_gid = mapping.get(cur, cur)
-                if new_gid != cur:
-                    device.groupId = new_gid
-
-            if carry_refs and scenes_service is not None:
-                try:
-                    scenes_changed = scenes_service.remap_group_ids(mapping)
-                except Exception:
-                    # swallow-ok: groups + devices are the critical
-                    # path; a failed scene rewrite leaves stale refs
-                    # but doesn't block the resort. Logged for diag.
-                    logger.warning(
-                        "remap_group_ids failed during group resort",
-                        exc_info=True,
-                    )
-
-            _save_groups_quietly("resort")
-
-        scopes = {state_scope.GROUPS, state_scope.DEVICE_MEMBERSHIP}
-        if scenes_changed > 0:
-            scopes.add(state_scope.SCENES)
-        _sse_refresh(ctx, scopes)
-
-        # JSON object keys must be strings; only emit pairs that
-        # actually moved so the client can render a concise summary.
-        moved = {str(old): new for old, new in mapping.items() if old != new}
+            if str(revision) == layout_revision(ctx.groups()):
+                return None
         return jsonify({
-            "ok": True,
-            "scenes_changed": scenes_changed,
-            "mapping": moved,
-        })
+            "ok": False,
+            "error": "The groups have been changed elsewhere in the meantime.",
+            "detail": {"code": "stale_revision"},
+        }), 409
 
     @bp.route("/api/groups/delete", methods=["POST"])
     def api_groups_delete():
-        """Delete a user group.
+        """Delete a user group and keep its number free.
 
-        Devices in the deleted group move to ``groupId = 0``
-        (Unconfigured). Devices in higher-indexed groups have their
-        ``groupId`` decremented by one so the index→group mapping
-        stays valid after the array shift. Scene actions referencing
-        the deleted group are rewritten via
-        :meth:`SceneService.renumber_group_references`. Static groups
-        (currently only "All WLED Nodes") remain undeletable.
+        No other group changes its number. The devices of the group go to
+        ``groupId = 0`` (Unconfigured) and so do the scene actions that
+        address it; the devices that are switched on are told in a task.
+        Static groups (currently only "All WLED Nodes") cannot be deleted.
 
-        Nothing is sent to the devices here. A device that is switched on
-        keeps its old number until "Re-sync group config" or its next start.
+        ``revision`` as for ``/api/groups/resort``.
         """
         body = request.get_json(silent=True) or {}
         try:
             gid = require_int(body, "id", label="group id")
         except RequestParseError as ex:
             return jsonify({"ok": False, "error": str(ex)}), 400
+        stale = _groups_changed_meanwhile(body)
+        if stale is not None:
+            return stale
 
-        moved_devices = 0
-        renumbered_devices = 0
-        renumbered_scenes = 0
-        with ctx.rl_lock:
-            if gid < 0 or gid >= len(ctx.groups()):
-                return jsonify({"ok": False, "error": "invalid group id"}), 400
-            group = ctx.groups()[gid]
-            if getattr(group, "static_group", 0):
-                return jsonify({"ok": False, "error": "static group"}), 400
-
-            # Move devices in the deleted group to Unconfigured (0);
-            # decrement higher-indexed devices so their groupId stays
-            # consistent after the array shift below.
-            for device in ctx.devices():
-                try:
-                    cur = int(getattr(device, "groupId", 0) or 0)
-                except (TypeError, ValueError):
-                    continue
-                if cur == gid:
-                    device.groupId = 0
-                    moved_devices += 1
-                elif cur > gid:
-                    device.groupId = cur - 1
-                    renumbered_devices += 1
-
-            # Rewrite scene group references the same way.
-            if scenes_service is not None:
-                try:
-                    renumbered_scenes = scenes_service.renumber_group_references(gid)
-                except Exception:
-                    # swallow-ok: the group + device renumber is the
-                    # critical path; a failed scene rewrite leaves
-                    # stale references but doesn't block deletion.
-                    # The cap-filter UI will show the stale ids on
-                    # next edit. Log for diagnosis.
-                    logger.warning(
-                        "renumber_group_references failed during group delete",
-                        exc_info=True,
-                    )
-
-            # Now actually drop the group entry.
-            if ctx.group_repo is not None:
-                ctx.group_repo.remove(gid)
-            else:
-                del ctx.rl_grouplist[gid]
-            _save_groups_quietly("delete")
-
-        # SSE: groups + devices + (if scenes were touched) scenes.
-        scopes = {state_scope.GROUPS, state_scope.DEVICE_MEMBERSHIP}
-        if renumbered_scenes:
-            scopes.add(state_scope.SCENES)
-        _sse_refresh(ctx, scopes)
-        return jsonify({
-            "ok": True,
-            "moved_devices": moved_devices,
-            "renumbered_devices": renumbered_devices,
-            "renumbered_scenes": renumbered_scenes,
-        })
+        payload, refused = _change_group_numbers(
+            lambda groups: plan_delete(groups, gid),
+            carry_references=True, what="delete",
+        )
+        if refused is not None:
+            return refused
+        # The names of the time when the groups behind it moved up.
+        payload["moved_devices"] = payload["devices_changed"]
+        payload["renumbered_devices"] = 0
+        payload["renumbered_scenes"] = payload["scenes_changed"]
+        return jsonify(payload)
 
     @bp.route("/api/groups/force", methods=["POST"])
     def api_groups_force():
@@ -2605,6 +2660,7 @@ def register_api_routes(bp, ctx):
                 skip_offline=skip_offline,
                 progress_cb=_progress,
             )
+            _save_groups_quietly("force", scopes={state_scope.NONE})
             _sse_refresh(ctx, scopes_set)
             return outcome
 
@@ -3266,7 +3322,7 @@ def register_api_routes(bp, ctx):
         out = {}
         for gid, group in enumerate(repo.list()):
             network_id = getattr(group, "network_id", None)
-            if getattr(group, "static_group", 0) or (gid == 0 and gid not in used):
+            if getattr(group, "static_group", 0) or is_gap(group) or (gid == 0 and gid not in used):
                 continue
             if not explicit or not network_id or network_id in networks:
                 out[gid] = str(getattr(group, "name", "") or f"group {gid}")

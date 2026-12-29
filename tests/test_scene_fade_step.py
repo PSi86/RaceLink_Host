@@ -74,7 +74,7 @@ class StoreTests(_WithStore):
 
     def test_groups_follow_when_one_is_deleted_or_moved(self):
         self._stored(_fade("except", 2, 5), _fade("groups", 5))
-        self.scenes.renumber_group_references(2)
+        self.scenes.remap_group_ids({2: 0, 5: 4})
         self.assertEqual([a["target"]["value"] for a in self.scenes.get("s")["actions"]], [[0, 4], [4]])
         self.scenes.remap_group_ids({4: 7})
         self.assertEqual([a["target"]["value"] for a in self.scenes.get("s")["actions"]], [[0, 7], [7]])

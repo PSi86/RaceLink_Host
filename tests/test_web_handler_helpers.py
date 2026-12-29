@@ -7,6 +7,7 @@ import types
 import unittest
 from unittest.mock import MagicMock
 
+from racelink.domain import RL_Device
 from racelink.web.api import (
     _apply_device_meta_updates,
     _iterate_force_groups,
@@ -19,9 +20,14 @@ class _FakeGroupRepo:
     def __init__(self):
         self.items = []
 
-    def append(self, group):
-        self.items.append(group)
-        return len(self.items) - 1
+    def list(self):
+        return self.items
+
+
+def _dev(addr, groupId, link_online, name=""):
+    dev = RL_Device(addr, dev_type=4, name=name, groupId=groupId)
+    dev.link_online = link_online
+    return dev
 
 
 class _FakeRepo:
@@ -103,11 +109,12 @@ class PrepareDiscoverTargetTests(unittest.TestCase):
 
     def test_preserves_explicit_target(self):
         repo = _FakeGroupRepo()
+        repo.items = [object()] * 6
         ctx = _fake_ctx(group_repo=repo)
         target, created = _prepare_discover_target(ctx, target_gid=5, new_group_name=None)
         self.assertEqual(target, 5)
         self.assertIsNone(created)
-        self.assertEqual(repo.items, [])
+        self.assertEqual(len(repo.items), 6)
 
     def test_new_group_name_overrides_target_selector(self):
         # Regression: the Discover dialog always sends ``targetGroupId``
@@ -155,8 +162,8 @@ class ApplyDeviceMetaUpdatesDoesNotHoldLockAcrossBlockingIO(unittest.TestCase):
         # path skips the wire send for offline devices entirely. To
         # exercise the locking-discipline regression we need devices
         # that actually trigger the blocking ``setNodeGroupId`` call.
-        d1 = types.SimpleNamespace(addr="AA", name="a", groupId=0, link_online=True)
-        d2 = types.SimpleNamespace(addr="BB", name="b", groupId=0, link_online=True)
+        d1 = _dev(addr="AA", name="a", groupId=0, link_online=True)
+        d2 = _dev(addr="BB", name="b", groupId=0, link_online=True)
 
         reader_acquisitions: list[float] = []
         reader_stop = threading.Event()
@@ -227,15 +234,15 @@ class ApplyDeviceMetaUpdatesDoesNotHoldLockAcrossBlockingIO(unittest.TestCase):
 
 class ApplyDeviceMetaUpdatesTests(unittest.TestCase):
     def test_rename_single_device(self):
-        dev = types.SimpleNamespace(addr="AABBCC", name="old", groupId=0, link_online=True)
+        dev = _dev(addr="AABBCC", name="old", groupId=0, link_online=True)
         ctx = _fake_ctx(devices={"AABBCC": dev})
         outcome = _apply_device_meta_updates(ctx, macs=["AABBCC"], new_group=None, new_name="new-name")
         self.assertEqual(outcome["changed"], 1)
         self.assertEqual(dev.name, "new-name")
 
     def test_regroup_multiple_devices(self):
-        d1 = types.SimpleNamespace(addr="AA", name="a", groupId=0, link_online=True)
-        d2 = types.SimpleNamespace(addr="BB", name="b", groupId=0, link_online=True)
+        d1 = _dev(addr="AA", name="a", groupId=0, link_online=True)
+        d2 = _dev(addr="BB", name="b", groupId=0, link_online=True)
         ctx = _fake_ctx(devices={"AA": d1, "BB": d2})
         outcome = _apply_device_meta_updates(ctx, macs=["AA", "BB"], new_group=3, new_name=None)
         self.assertEqual(outcome["changed"], 2)
@@ -246,8 +253,8 @@ class ApplyDeviceMetaUpdatesTests(unittest.TestCase):
         self.assertEqual(ctx.rl_instance.set_group_calls, [("AA", 3), ("BB", 3)])
 
     def test_rename_ignored_for_multi_selection(self):
-        d1 = types.SimpleNamespace(addr="AA", name="a", groupId=0, link_online=True)
-        d2 = types.SimpleNamespace(addr="BB", name="b", groupId=0, link_online=True)
+        d1 = _dev(addr="AA", name="a", groupId=0, link_online=True)
+        d2 = _dev(addr="BB", name="b", groupId=0, link_online=True)
         ctx = _fake_ctx(devices={"AA": d1, "BB": d2})
         outcome = _apply_device_meta_updates(ctx, macs=["AA", "BB"], new_group=None, new_name="collision")
         self.assertEqual(outcome["changed"], 0)
@@ -258,8 +265,8 @@ class ApplyDeviceMetaUpdatesTests(unittest.TestCase):
         already-offline devices. Host-side groupId still updates;
         the auto-restore mechanism pushes the new value when the
         device next comes back online."""
-        d1 = types.SimpleNamespace(addr="AA", name="a", groupId=0, link_online=False)
-        d2 = types.SimpleNamespace(addr="BB", name="b", groupId=0, link_online=False)
+        d1 = _dev(addr="AA", name="a", groupId=0, link_online=False)
+        d2 = _dev(addr="BB", name="b", groupId=0, link_online=False)
         ctx = _fake_ctx(devices={"AA": d1, "BB": d2})
         outcome = _apply_device_meta_updates(ctx, macs=["AA", "BB"], new_group=5, new_name=None)
         # No setNodeGroupId calls fired — that's the win (eliminates
@@ -278,8 +285,8 @@ class ApplyDeviceMetaUpdatesTests(unittest.TestCase):
     def test_mixed_online_offline_only_online_sent(self):
         """Mixed selection: only the online device gets a SET_GROUP
         sent; the offline one is skipped."""
-        d_on = types.SimpleNamespace(addr="ON", name="a", groupId=0, link_online=True)
-        d_off = types.SimpleNamespace(addr="OFF", name="b", groupId=0, link_online=False)
+        d_on = _dev(addr="ON", name="a", groupId=0, link_online=True)
+        d_off = _dev(addr="OFF", name="b", groupId=0, link_online=False)
         ctx = _fake_ctx(devices={"ON": d_on, "OFF": d_off})
         outcome = _apply_device_meta_updates(ctx, macs=["ON", "OFF"], new_group=7, new_name=None)
         self.assertEqual(ctx.rl_instance.set_group_calls, [("ON", 7)])
@@ -298,10 +305,8 @@ class ApplyDeviceMetaUpdatesTests(unittest.TestCase):
             offline_calls.append(reason)
             dev.link_online = False
 
-        dev = types.SimpleNamespace(
-            addr="AA", name="a", groupId=0, link_online=True,
-            mark_offline=_mark_offline,
-        )
+        dev = _dev(addr="AA", name="a", groupId=0, link_online=True)
+        dev.mark_offline = _mark_offline
         ctx = _fake_ctx(devices={"AA": dev})
         ctx.rl_instance = _FakeRlInstance({"AA": dev}, set_group_returns=False)
         outcome = _apply_device_meta_updates(ctx, macs=["AA"], new_group=4, new_name=None)
@@ -407,8 +412,8 @@ class IterateForceGroupsTests(unittest.TestCase):
         doesn't model the real per-device timeout — the unit test's
         job here is just to confirm the wire send fires.
         """
-        d1 = types.SimpleNamespace(addr="AA", groupId=1, link_online=False)
-        d2 = types.SimpleNamespace(addr="BB", groupId=2, link_online=False)
+        d1 = _dev(addr="AA", groupId=1, link_online=False)
+        d2 = _dev(addr="BB", groupId=2, link_online=False)
         ctx = _fake_ctx(devices={"AA": d1, "BB": d2})
         outcome = _iterate_force_groups(ctx)
         self.assertEqual(
@@ -422,8 +427,8 @@ class IterateForceGroupsTests(unittest.TestCase):
         """Operator opt-in: ``skip_offline=True`` keeps offline
         devices off the wire (auto-restore handles them on next
         reply)."""
-        d1 = types.SimpleNamespace(addr="AA", groupId=1, link_online=False)
-        d2 = types.SimpleNamespace(addr="BB", groupId=2, link_online=False)
+        d1 = _dev(addr="AA", groupId=1, link_online=False)
+        d2 = _dev(addr="BB", groupId=2, link_online=False)
         ctx = _fake_ctx(devices={"AA": d1, "BB": d2})
         outcome = _iterate_force_groups(ctx, skip_offline=True)
         self.assertEqual(ctx.rl_instance.set_group_calls, [],
@@ -439,8 +444,8 @@ class IterateForceGroupsTests(unittest.TestCase):
         Distinct from bulk-set which mutates groupId from operator
         input — force_groups re-pushes whatever's already stored.
         """
-        d1 = types.SimpleNamespace(addr="AA", groupId=1, link_online=True)
-        d2 = types.SimpleNamespace(addr="BB", groupId=2, link_online=True)
+        d1 = _dev(addr="AA", groupId=1, link_online=True)
+        d2 = _dev(addr="BB", groupId=2, link_online=True)
         ctx = _fake_ctx(devices={"AA": d1, "BB": d2})
         outcome = _iterate_force_groups(ctx)
         self.assertEqual(ctx.rl_instance.set_group_calls, [("AA", 1), ("BB", 2)])
@@ -453,7 +458,7 @@ class IterateForceGroupsTests(unittest.TestCase):
         the SET_GROUP fires. Mirrors the legacy ``forceGroups`` path."""
         # Fixture has 3 groups (default _FakeRlInstance.groups). A
         # device with groupId=5 is out of range and must be clamped.
-        d_bad = types.SimpleNamespace(addr="AA", groupId=5, link_online=True)
+        d_bad = _dev(addr="AA", groupId=5, link_online=True)
         ctx = _fake_ctx(devices={"AA": d_bad})
         outcome = _iterate_force_groups(ctx, sanity_check=True)
         self.assertEqual(d_bad.groupId, 0, "out-of-range groupId not clamped")
@@ -465,7 +470,7 @@ class IterateForceGroupsTests(unittest.TestCase):
         device with a stale out-of-range groupId still gets its
         in-memory state corrected, so when it next comes online the
         auto-restore mechanism pushes the *fixed* value."""
-        d_bad = types.SimpleNamespace(addr="AA", groupId=99, link_online=False)
+        d_bad = _dev(addr="AA", groupId=99, link_online=False)
         ctx = _fake_ctx(devices={"AA": d_bad})
         _iterate_force_groups(ctx, sanity_check=True, skip_offline=True)
         self.assertEqual(d_bad.groupId, 0, "offline device's groupId not clamped")
@@ -475,8 +480,8 @@ class IterateForceGroupsTests(unittest.TestCase):
         offline devices count as ``skipped_offline``. Mixed scenario
         with one of each, with ``skip_offline=True`` so the offline
         device hits the skip branch."""
-        d_on = types.SimpleNamespace(addr="ON", groupId=1, link_online=True)
-        d_off = types.SimpleNamespace(addr="OFF", groupId=1, link_online=False)
+        d_on = _dev(addr="ON", groupId=1, link_online=True)
+        d_off = _dev(addr="OFF", groupId=1, link_online=False)
         ctx = _fake_ctx(devices={"ON": d_on, "OFF": d_off})
         # Force the online device to fail its ACK.
         ctx.rl_instance = _FakeRlInstance(
@@ -491,8 +496,8 @@ class IterateForceGroupsTests(unittest.TestCase):
         self.assertEqual(outcome["total"], 2)
 
     def test_progress_callback_fires_per_device(self):
-        d1 = types.SimpleNamespace(addr="AA", groupId=1, link_online=True)
-        d2 = types.SimpleNamespace(addr="BB", groupId=2, link_online=True)
+        d1 = _dev(addr="AA", groupId=1, link_online=True)
+        d2 = _dev(addr="BB", groupId=2, link_online=True)
         ctx = _fake_ctx(devices={"AA": d1, "BB": d2})
         events: list[tuple] = []
 

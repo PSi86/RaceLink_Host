@@ -219,9 +219,8 @@ class GroupCreateNetworkAgnosticTests(unittest.TestCase):
             def __init__(self):
                 self.items: list = []
 
-            def append(self, group):
-                self.items.append(group)
-                return len(self.items) - 1
+            def list(self):
+                return self.items
 
         class _Ctx:
             pass

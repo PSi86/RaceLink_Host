@@ -664,7 +664,7 @@ class GatewayServiceTests(unittest.TestCase):
                 "opc": LP.OPC_DEVICES,
                 "reply": "IDENTIFY_REPLY",
                 "mac6": bytes.fromhex("001122334455"),
-                "groupId": 5,
+                "groupId": 3,
                 "caps": 2,
                 "version": 4,
             }
@@ -672,7 +672,7 @@ class GatewayServiceTests(unittest.TestCase):
 
         new_dev = controller.device_repository.get_by_addr("001122334455")
         self.assertIsNotNone(new_dev)
-        self.assertEqual(new_dev.groupId, 5)
+        self.assertEqual(new_dev.groupId, 3)
         self.assertEqual(controller.group_assignments, [])
 
     def test_identify_reply_with_group_zero_keeps_unknown_device_unconfigured(self):

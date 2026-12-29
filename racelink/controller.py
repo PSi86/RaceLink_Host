@@ -17,6 +17,8 @@ from racelink.domain import (
     create_device,
     state_scope,
 )
+from racelink.domain.group_numbers import group_exists
+from racelink.services.group_change_gate import GroupChangeGate
 from racelink.services import (
     ConfigService,
     ControlService,
@@ -233,6 +235,7 @@ class RaceLink_Host:
         self.group_restore_service = GroupRestoreService(
             self, self.discovery_service, self.gateway_service,
         )
+        self.group_change_gate = GroupChangeGate()
         # Stage 3 Part D: gateway bind-state machine. Wired up here so
         # ``_attach_transport`` can call ``evaluate`` during the boot/
         # reconnect flow; the SSE broadcaster is attached later by the
@@ -700,6 +703,10 @@ class RaceLink_Host:
             loaded_version,
         )
         loaded_devices = []
+        groups_before = {
+            dev.addr: (dev.groupId, dev.group_pending)
+            for dev in self.device_repository.list()
+        }
 
         for device in config_list_devices:
             logger.debug(device)
@@ -759,6 +766,12 @@ class RaceLink_Host:
                 lkrf = device.get("last_known_rf_config")
                 if isinstance(lkrf, dict):
                     dev_obj.last_known_rf_config = dict(lkrf)
+                dev_obj.group_pending = bool(device.get("group_pending", False))
+                before = groups_before.get(dev_obj.addr)
+                if before is not None and before != (dev_obj.groupId, False):
+                    # Another configuration is being loaded, a backup for
+                    # example. The node still has the group it was in until now.
+                    dev_obj.group_pending = True
                 loaded_devices.append(dev_obj)
             except Exception:
                 logger.exception("RL: failed to load device entry from DB: %r", device)
@@ -779,6 +792,7 @@ class RaceLink_Host:
             lap_pct = group.get("lap_pct")
             if isinstance(lap_pct, (int, float)) and 0 <= lap_pct < 100:
                 grp.lap_pct = float(lap_pct)
+            grp.deleted = bool(group.get("deleted", False))
             loaded_groups.append(grp)
 
         loaded_groups = [
@@ -1852,15 +1866,18 @@ class RaceLink_Host:
                 ev.get("ack_status"),
                 ev.get("ack_of"),
             )
+        elif int(targetDevice.groupId) & 0xFF == group_id:
+            # Not when the device has been moved again while we were waiting.
+            targetDevice.group_pending = False
         return ok
 
     def forceGroups(self, args=None, sanityCheck: bool = True) -> None:
         logger.debug("Forcing all known devices to their stored groups.")
-        num_groups = len(self.group_repository.list())
+        groups = self.group_repository.list()
 
         for device in self.device_repository.list():
-            if sanityCheck is True and device.groupId >= num_groups:
-                device.groupId = 0
+            if sanityCheck is True and not group_exists(groups, device.groupId):
+                device.move_to_group(0)
             self.setNodeGroupId(device, forceSet=True)
 
     def _require_transport(self, context: str):

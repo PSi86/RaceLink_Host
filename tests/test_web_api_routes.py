@@ -291,28 +291,20 @@ class GroupsRenameDeleteValidationTests(unittest.TestCase):
         self.assertTrue(result["ok"])
 
     def test_delete_non_empty_group_moves_devices_to_unconfigured(self):
-        """Feature 1 (2026-04-29): /api/groups/delete now accepts
-        non-empty groups by moving the devices to groupId=0 instead
-        of rejecting. Devices in higher-indexed groups are
-        renumbered down by one to keep the index→group mapping
-        valid after the array shift."""
-        # Fixture has two devices: one in groupId=1, one in groupId=2.
-        # Group at list-index 1 ("Group 2" in the fixture) is
-        # non-static so it can be deleted.
+        """The devices of the deleted group go to groupId=0. The other
+        groups keep their number, and so do their devices."""
         ctx = self.ctx
-        # Position the devices: one in the to-be-deleted group, one
-        # in a higher-indexed group so we can verify the renumber.
-        ctx._devices[0].groupId = 1   # will move to 0
-        ctx._devices[1].groupId = 2   # will renumber to 1
+        ctx._groups.append(RL_DeviceGroup("Group 4"))
+        ctx._devices[0].groupId = 1
+        ctx._devices[1].groupId = 3
         self._set_body({"id": 1})
         result = self._post("/api/groups/delete")
         self.assertNotIsInstance(result, tuple, f"unexpected error: {result}")
         self.assertTrue(result["ok"])
         self.assertEqual(result["moved_devices"], 1)
-        self.assertEqual(result["renumbered_devices"], 1)
-        # Confirm the in-memory device groupIds reflect the changes.
-        self.assertEqual(int(ctx._devices[0].groupId), 0)
-        self.assertEqual(int(ctx._devices[1].groupId), 1)
+        self.assertEqual(result["renumbered_devices"], 0)
+        self.assertEqual([d.groupId for d in ctx._devices], [0, 3])
+        self.assertEqual(ctx._groups[3].name, "Group 4")
 
     def test_delete_static_group_still_rejected(self):
         """The static-group guard (e.g. ``All WLED Nodes``) still

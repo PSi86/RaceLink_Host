@@ -57,6 +57,7 @@ import logging
 import time
 from typing import Iterable, Optional
 
+from ..domain.group_numbers import is_gap
 from ..domain.network_boundary import (
     NetworkBoundaryViolation,
     validate_network_kind_match,
@@ -743,7 +744,7 @@ class RfMigrationService:
         unknown_gids: list = []
         for gid in clean_gids:
             grp = groups_list[gid] if 0 <= gid < len(groups_list) else None
-            if grp is None:
+            if grp is None or is_gap(grp):
                 unknown_gids.append(gid)
             else:
                 resolved_groups.append((gid, grp))

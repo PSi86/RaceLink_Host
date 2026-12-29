@@ -803,16 +803,9 @@ class SceneServicePersistenceTests(unittest.TestCase):
         self.assertEqual(svc.list(), [])
 
 
-class RenumberGroupReferencesTests(unittest.TestCase):
-    """Group-deletion path: ``SceneService.renumber_group_references``
-    rewrites every persisted scene's group references after the API
-    deletes the group at index ``deleted_gid``.
-
-    Shift contract:
-      * value == deleted_gid → 0 (collapse to Unconfigured)
-      * value >  deleted_gid → value - 1
-      * value <  deleted_gid → unchanged
-    """
+class DeleteAndCloseGapTests(unittest.TestCase):
+    """Scenes follow when a group is deleted and the gap is closed in one step:
+    the deleted number becomes 0 (Unconfigured), higher ones move down."""
 
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -820,11 +813,14 @@ class RenumberGroupReferencesTests(unittest.TestCase):
         self.path = os.path.join(self._tmp.name, "scenes.json")
         self.svc = SceneService(storage_path=self.path)
 
+    def _delete_and_close_gap(self, number):
+        return self.svc.remap_group_ids({number: 0, **{old: old - 1 for old in range(number + 1, 20)}})
+
     def test_no_op_when_no_scene_references_deleted_group(self):
         self.svc.create(
             label="A", actions=[_rl_preset_action(group_id=5)],
         )
-        changed = self.svc.renumber_group_references(deleted_gid=2)
+        changed = self._delete_and_close_gap(2)
         self.assertEqual(changed, 1)  # group 5 shifted to 4
         # Legacy singular `group` migrated to `groups` list at canonicalisation;
         # the renumber rewrites every entry.
@@ -833,14 +829,14 @@ class RenumberGroupReferencesTests(unittest.TestCase):
 
     def test_top_level_target_collapses_when_id_matches(self):
         self.svc.create(label="A", actions=[_rl_preset_action(group_id=3)])
-        changed = self.svc.renumber_group_references(deleted_gid=3)
+        changed = self._delete_and_close_gap(3)
         self.assertEqual(changed, 1)
         self.assertEqual(self.svc.list()[0]["actions"][0]["target"],
                          {"kind": "groups", "value": [0]})
 
     def test_lower_indexed_target_stays_unchanged(self):
         self.svc.create(label="A", actions=[_rl_preset_action(group_id=1)])
-        changed = self.svc.renumber_group_references(deleted_gid=5)
+        changed = self._delete_and_close_gap(5)
         # Lower id is unchanged → no rewrite needed → changed count is 0.
         self.assertEqual(changed, 0)
         self.assertEqual(self.svc.list()[0]["actions"][0]["target"],
@@ -856,7 +852,7 @@ class RenumberGroupReferencesTests(unittest.TestCase):
                 "actions": [],
             }],
         )
-        changed = self.svc.renumber_group_references(deleted_gid=3)
+        changed = self._delete_and_close_gap(3)
         self.assertEqual(changed, 1)
         scene = self.svc.list()[0]
         # 1 stays, 3 collapses to 0, 5 shifts to 4. The container target's
@@ -878,7 +874,7 @@ class RenumberGroupReferencesTests(unittest.TestCase):
                 "actions": [],
             }],
         )
-        changed = self.svc.renumber_group_references(deleted_gid=1)
+        changed = self._delete_and_close_gap(1)
         self.assertEqual(changed, 1)
         self.assertEqual(self.svc.list()[0]["actions"][0]["target"],
                          {"kind": "groups", "value": [0, 1]})
@@ -896,7 +892,7 @@ class RenumberGroupReferencesTests(unittest.TestCase):
                 "actions": [],
             }],
         )
-        changed = self.svc.renumber_group_references(deleted_gid=2)
+        changed = self._delete_and_close_gap(2)
         self.assertEqual(changed, 0)
         self.assertEqual(self.svc.list()[0]["actions"][0]["target"],
                          {"kind": "broadcast"})
@@ -917,7 +913,7 @@ class RenumberGroupReferencesTests(unittest.TestCase):
                 ],
             }],
         )
-        changed = self.svc.renumber_group_references(deleted_gid=3)
+        changed = self._delete_and_close_gap(3)
         self.assertEqual(changed, 1)
         scene = self.svc.list()[0]
         # Both the parent groups list and the child target are rewritten;
@@ -943,7 +939,7 @@ class RenumberGroupReferencesTests(unittest.TestCase):
                 "actions": [],
             }],
         )
-        changed = self.svc.renumber_group_references(deleted_gid=3)
+        changed = self._delete_and_close_gap(3)
         self.assertEqual(changed, 1)
         scene = self.svc.list()[0]
         # id=3 collapses to 0, id=5 shifts to 4.
@@ -957,7 +953,7 @@ class RenumberGroupReferencesTests(unittest.TestCase):
         self.svc.create(label="A", actions=[_rl_preset_action(group_id=5)])
         # Scene B: references group 1 (below deleted_gid=3) → no change.
         self.svc.create(label="B", actions=[_rl_preset_action(group_id=1)])
-        changed = self.svc.renumber_group_references(deleted_gid=3)
+        changed = self._delete_and_close_gap(3)
         self.assertEqual(changed, 1)
         scenes = {s["label"]: s for s in self.svc.list()}
         self.assertEqual(scenes["A"]["actions"][0]["target"],
@@ -969,7 +965,7 @@ class RenumberGroupReferencesTests(unittest.TestCase):
         """A delete + reload cycle must show the renumbered values
         on disk, not just in memory."""
         self.svc.create(label="A", actions=[_rl_preset_action(group_id=5)])
-        self.svc.renumber_group_references(deleted_gid=3)
+        self._delete_and_close_gap(3)
         # Fresh service loads from disk.
         svc2 = SceneService(storage_path=self.path)
         self.assertEqual(svc2.list()[0]["actions"][0]["target"],

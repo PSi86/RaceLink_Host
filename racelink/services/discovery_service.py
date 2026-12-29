@@ -150,7 +150,7 @@ class DiscoveryService:
                 dev = self.controller.getDeviceFromAddress(addr)
                 if not dev:
                     continue
-                dev.groupId = assigned_group
+                dev.move_to_group(assigned_group)
                 self.gateway_service.forget_group_restore(addr)
                 self.controller.setNodeGroupId(dev)
             # First device(s) landing in a network-agnostic group stamp its

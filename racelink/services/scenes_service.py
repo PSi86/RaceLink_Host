@@ -1397,14 +1397,10 @@ class SceneService:
     def remap_group_ids(self, mapping: Dict[int, int]) -> int:
         """Apply an old→new groupId mapping to every scene action.
 
-        Sibling of :meth:`renumber_group_references`. Where the
-        post-delete shift is implicit (``deleted_gid`` plus the
-        ``higher→down-by-one`` rule), the resort flow needs an
-        explicit permutation map. Both walk the same four reference
-        sites — top-level target, offset_group container target,
-        offset_group child targets (recursive), explicit-offset
-        per-group entries — through sibling helpers
-        :func:`_remap_action` / :func:`_remap_actions_for_mapping`.
+        A deleted group is mapped to 0: its devices are in Unconfigured
+        now, and the scene action follows them. Covers the top-level target,
+        the offset_group container target, its child targets (recursive) and
+        the explicit per-group offsets.
 
         Identity mappings (``{1: 1, 2: 2}``) are no-ops: nothing is
         re-canonicalised and ``_fire_changed`` does not fire. Re-
@@ -1424,61 +1420,6 @@ class SceneService:
                 )
                 if was_changed:
                     changed += 1
-                    new_entry = dict(scene)
-                    new_entry["actions"] = _canonical_actions(new_actions)
-                    new_entry["updated"] = _now_iso()
-                    new_items.append(new_entry)
-                else:
-                    new_items.append(scene)
-            if changed:
-                self._write_atomic(new_items)
-                self._invalidate()
-        if changed:
-            self._fire_changed()
-        return changed
-
-    def renumber_group_references(self, deleted_gid: int) -> int:
-        """Rewrite every scene's group references after a group deletion.
-
-        When a group at index ``deleted_gid`` is removed, every device
-        and every persisted reference to a higher-indexed group must
-        shift down by 1. This method handles the *scene* side of that
-        bookkeeping (the API route handles the *device* side).
-
-        Per-reference rule:
-
-        * ``value == deleted_gid`` → 0  (the device is now in
-          Unconfigured; the scene action's target follows it).
-        * ``value > deleted_gid``  → ``value - 1`` (the higher-indexed
-          group's id shifted down by one).
-        * ``value < deleted_gid``  → unchanged.
-
-        Touches every group reference in every action: top-level
-        ``target.value`` for ``kind == "group"``, ``offset_group``
-        container ``groups`` lists, and ``offset_group`` child
-        ``target.value`` for ``kind == "group"``. ``"all"`` and
-        ``"scope"`` references aren't tied to a specific id and
-        pass through untouched.
-
-        Returns the number of scenes whose actions were modified
-        (caller can surface this in the operator-facing response).
-        """
-        changed = 0
-        with self._lock:
-            items = list(self._items())
-            new_items = []
-            for scene in items:
-                new_actions, was_changed = _renumber_actions_for_deleted_group(
-                    scene["actions"], deleted_gid,
-                )
-                if was_changed:
-                    changed += 1
-                    # Re-canonicalise so the stored order matches what
-                    # the validator emits on a fresh load (the
-                    # offset_group ``groups`` list is sorted; the
-                    # explicit-mode ``values`` list is sorted by id).
-                    # Without this the in-memory cache would diverge
-                    # from the post-load state.
                     new_entry = dict(scene)
                     new_entry["actions"] = _canonical_actions(new_actions)
                     new_entry["updated"] = _now_iso()
@@ -1523,168 +1464,9 @@ class SceneService:
         self._fire_changed()
 
 
-def _shift_group_value(value: int, deleted_gid: int) -> int:
-    """Apply the post-deletion shift rule to a single group id.
-
-    * value == deleted_gid → 0 (the group is gone; references collapse to Unconfigured)
-    * value >  deleted_gid → value - 1 (higher indices shifted down)
-    * value <  deleted_gid → unchanged
-    """
-    if value == deleted_gid:
-        return 0
-    if value > deleted_gid:
-        return value - 1
-    return value
-
-
-def _renumber_actions_for_deleted_group(
-    actions: List[Dict[str, Any]],
-    deleted_gid: int,
-) -> tuple[List[Dict[str, Any]], bool]:
-    """Walk a scene's actions and rewrite every group reference per
-    :func:`_shift_group_value`. Returns ``(new_actions, changed)``.
-
-    ``new_actions`` is a defensive deep-copy when ``changed`` is True,
-    or the original list reference when no rewrite happened (so the
-    caller can short-circuit the persist write).
-    """
-    changed = False
-    new_actions: List[Dict[str, Any]] = []
-    for action in actions:
-        new_action, action_changed = _renumber_action(action, deleted_gid)
-        if action_changed:
-            changed = True
-        new_actions.append(new_action)
-    return (new_actions if changed else actions), changed
-
-
-def _shift_target_groups_list(
-    target: Dict[str, Any], deleted_gid: int,
-) -> tuple[Dict[str, Any], bool]:
-    """Apply :func:`_shift_group_value` to every id in a
-    ``"groups"`` or ``"except"`` target, deduping any collapses to 0.
-
-    Returns ``(new_target, changed)`` where ``changed`` is False when
-    nothing moved (caller can short-circuit). The returned target is a
-    fresh dict only when changed.
-    """
-    if target.get("kind") not in ("groups", "except"):
-        return target, False
-    raw_value = target.get("value")
-    if not isinstance(raw_value, list):
-        return target, False
-    shifted_list = [_shift_group_value(int(g), deleted_gid) for g in raw_value]
-    seen: set[int] = set()
-    deduped: List[int] = []
-    for g in shifted_list:
-        if g not in seen:
-            seen.add(g)
-            deduped.append(g)
-    if deduped == list(raw_value):
-        return target, False
-    new_target = dict(target)
-    new_target["value"] = deduped
-    return new_target, True
-
-
-def _renumber_action(
-    action: Dict[str, Any],
-    deleted_gid: int,
-) -> tuple[Dict[str, Any], bool]:
-    """Rewrite group references in one action. See
-    :func:`_renumber_actions_for_deleted_group` for the contract.
-
-    Touches every group reference in the unified target shape:
-      * top-level ``target`` with ``kind == "groups"`` (or ``"except"``, fade);
-      * offset_group container ``target`` with ``kind == "groups"``;
-      * offset_group child ``target.kind == "groups"`` (recursed via
-        :func:`_renumber_actions_for_deleted_group`);
-      * offset_group ``offset.values[].id`` (explicit mode).
-
-    ``broadcast`` and ``device`` targets aren't tied to a specific group
-    id and pass through untouched.
-    """
-    kind = action.get("kind")
-    changed = False
-
-    # Top-level / offset_group container target: kind == "groups" with
-    # list value. (broadcast / device targets are id-agnostic.)
-    target = action.get("target")
-    new_target = target
-    if isinstance(target, dict):
-        new_target, t_changed = _shift_target_groups_list(target, deleted_gid)
-        if t_changed:
-            changed = True
-
-    # offset_group child actions recurse via the same logic — children
-    # are themselves actions with their own ``target``.
-    new_children = action.get("actions")
-    if kind == KIND_OFFSET_GROUP and isinstance(new_children, list):
-        rewritten_children, children_changed = _renumber_actions_for_deleted_group(
-            new_children, deleted_gid,
-        )
-        if children_changed:
-            new_children = rewritten_children
-            changed = True
-
-    # offset.values entries (per-group offset_ms map) — same shift rule
-    # on each ``id``. Drop the entry when its id collapses to 0 (unless
-    # 0 wasn't already present), to keep the explicit-mode list valid.
-    offset_block = action.get("offset")
-    new_offset = offset_block
-    if (
-        kind == KIND_OFFSET_GROUP
-        and isinstance(offset_block, dict)
-        and offset_block.get("mode") == "explicit"
-        and isinstance(offset_block.get("values"), list)
-    ):
-        rewritten_values: List[Dict[str, Any]] = []
-        seen_ids: set[int] = set()
-        offset_changed = False
-        for entry in offset_block["values"]:
-            try:
-                old = int(entry.get("id"))
-            except (TypeError, ValueError):
-                rewritten_values.append(entry)
-                continue
-            shifted = _shift_group_value(old, deleted_gid)
-            if shifted != old:
-                offset_changed = True
-            if shifted in seen_ids:
-                offset_changed = True
-                continue
-            seen_ids.add(shifted)
-            new_entry = dict(entry)
-            new_entry["id"] = shifted
-            rewritten_values.append(new_entry)
-        if offset_changed:
-            new_offset = dict(offset_block)
-            new_offset["values"] = rewritten_values
-            changed = True
-
-    if not changed:
-        return action, False
-
-    new_action = dict(action)
-    if new_target is not action.get("target"):
-        new_action["target"] = new_target
-    if kind == KIND_OFFSET_GROUP:
-        if new_children is not action.get("actions"):
-            new_action["actions"] = new_children
-        if new_offset is not action.get("offset"):
-            new_action["offset"] = new_offset
-    return new_action, True
-
-
 # ---------------------------------------------------------------------
-# Resort sibling: explicit old→new groupId mapping (not a delete-shift)
+# Following the groups when their numbers change
 # ---------------------------------------------------------------------
-#
-# The functions below mirror ``_renumber_*`` / ``_shift_*`` but take an
-# explicit ``Dict[int, int]`` mapping instead of a single deleted index.
-# Used by :meth:`SceneService.remap_group_ids` for the operator-driven
-# group resort flow. Same four reference sites, same dedup discipline,
-# same defensive-copy contract — only the per-id rule differs.
 
 def _map_group_value(value: int, mapping: Dict[int, int]) -> int:
     """Look up ``value`` in the mapping; unmapped ids pass through."""
@@ -1724,9 +1506,12 @@ def _remap_action(
     action: Dict[str, Any],
     mapping: Dict[int, int],
 ) -> tuple[Dict[str, Any], bool]:
-    """Rewrite group references in one action via an explicit
-    ``{old_gid: new_gid}`` mapping. Mirror of :func:`_renumber_action`
-    — same four reference sites, same fresh-dict contract.
+    """Rewrite group references in one action via a ``{old_gid: new_gid}``
+    mapping. Returns ``(new_action, changed)``; the action is a fresh dict
+    only when something changed.
+
+    ``broadcast`` and ``device`` targets aren't tied to a group and pass
+    through untouched.
     """
     kind = action.get("kind")
     changed = False
@@ -1801,8 +1586,8 @@ def _remap_actions_for_mapping(
     mapping: Dict[int, int],
 ) -> tuple[List[Dict[str, Any]], bool]:
     """Walk a scene's actions, applying :func:`_remap_action` to each.
-    Returns ``(new_actions, changed)`` with the same defensive-copy
-    contract as :func:`_renumber_actions_for_deleted_group`.
+    Returns ``(new_actions, changed)``: a new list when something changed,
+    otherwise the original one, so the caller can skip the write.
     """
     changed = False
     new_actions: List[Dict[str, Any]] = []

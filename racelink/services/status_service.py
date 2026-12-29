@@ -164,7 +164,14 @@ class StatusService:
         offline only for devices bound to THAT transport. The matcher
         is scoped to the transport's ``ident_mac`` so replies leaking
         through from other registries can't bias this transport's
-        count."""
+        count.
+
+        A node that answers and has missed a change of its group gets it
+        when the listening is over."""
+        with self.gateway_service.hold_group_restores(getattr(transport, "ident_mac", None)):
+            return self._poll_transport(transport, group_filter)
+
+    def _poll_transport(self, transport, group_filter) -> dict:
         recv3 = b"\xFF\xFF\xFF"
         group_id = int(group_filter) & 0xFF
         transport_ident = getattr(transport, "ident_mac", None)

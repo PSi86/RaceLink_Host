@@ -42,6 +42,7 @@ from typing import Optional
 from .._user_paths import user_data_path
 from .._version import VERSION as HOST_VERSION
 from ..domain import state_scope
+from ..domain.group_numbers import is_gap
 from ..state.persistence import CURRENT_SCHEMA_VERSION, dump_state
 
 logger = logging.getLogger(__name__)
@@ -107,7 +108,7 @@ class ConfigBackupService:
             "schema_version": CURRENT_SCHEMA_VERSION,
             "counts": {
                 "devices": len(devices),
-                "groups": len(groups),
+                "groups": sum(not is_gap(g) for g in groups),
                 "networks": len(networks),
             },
             "state": state_blob,

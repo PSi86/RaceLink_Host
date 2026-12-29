@@ -122,7 +122,9 @@ def wait_for(predicate, timeout=3.0):
     return False
 
 
-class GroupRestoreTests(unittest.TestCase):
+class HostWithRadio(unittest.TestCase):
+    """A real host with two networks, twelve groups and short radio times."""
+
     def setUp(self):
         for name, value in (
             ("COLLECT_IDLE_TIMEOUT_S", 0.05), ("COLLECT_MAX_CEILING_S", 0.12),
@@ -170,6 +172,8 @@ class GroupRestoreTests(unittest.TestCase):
                 mock.patch.object(self.host, "discoverPort", side_effect=attach):
             self.host.onStartup({})
 
+
+class GroupRestoreTests(HostWithRadio):
     # ---- on their own --------------------------------------------------
 
     def test_node_switched_on_before_the_host(self):

@@ -48,6 +48,12 @@ class RL_Device:
         self.version: int = int(version)
         self.caps: int = int(caps)
         self.groupId: int = int(groupId)
+        # True while the node has not confirmed ``groupId``: the host has
+        # changed it, and the node was switched off, out of reach, or has not
+        # answered yet. Until then it reacts to its previous number. The host
+        # sends the number again as soon as it hears from the node. Stored, so
+        # that a restart of the host does not lose it.
+        self.group_pending: bool = False
         # Multi-network attributes (Stage 2). ``network_id`` is the
         # stable UUID of the RL_Network this device is bound to;
         # ``None`` means "no network assigned yet" (will land in the
@@ -98,13 +104,23 @@ class RL_Device:
         self.link_error = None
         self.last_ack = {"ok": False, "opcode": None, "status": None, "seq": None, "ts": 0.0}
 
+    def move_to_group(self, group_id: int) -> None:
+        """Put the device into another group. The node does not know yet."""
+        gid = int(group_id) & 0xFF
+        if gid != self.groupId:
+            self.group_pending = True
+        self.groupId = gid
+
     def update_from_identify(self, version, dev_type, groupId, mac6_bytes, host_rssi=None, host_snr=None):
         self.version = int(version) if version is not None else self.version
         if dev_type is not None:
             self.caps = int(dev_type)
             self.dev_type = int(dev_type)
 
-        if self.groupId == 0 and groupId:
+        # A node the host has no group for brings its own along. Not when the
+        # host has just taken it out of its group: then the node only has not
+        # heard of it, and the number may belong to another group by now.
+        if self.groupId == 0 and groupId and not self.group_pending:
             self.groupId = int(groupId) & 0xFF
 
         if host_rssi is not None:
@@ -193,6 +209,7 @@ class RL_DeviceGroup:
         dev_type: int = 0,
         network_id: Optional[str] = None,
         lap_pct: Optional[float] = None,
+        deleted: bool = False,
     ):
         self.name: str = name
         self.static_group: int = static_group
@@ -208,6 +225,14 @@ class RL_DeviceGroup:
         # group when the operator reorders the list. See
         # :func:`racelink.domain.track.lap_positions`.
         self.lap_pct: Optional[float] = float(lap_pct) if lap_pct is not None else None
+        # A gap: the group is gone, its number is kept free. See
+        # :mod:`racelink.domain.group_numbers`.
+        self.deleted: bool = bool(deleted)
+
+    @classmethod
+    def gap(cls) -> "RL_DeviceGroup":
+        # The name is what a host that does not know gaps will show.
+        return cls("(deleted)", deleted=True)
 
 
 #: The network *kinds* RaceLink understands. ``"rf"`` is the historical

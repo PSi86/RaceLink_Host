@@ -25,6 +25,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional
 
 from ..transport.broadcast_target import BroadcastTarget
+from .group_change_gate import SCENE_REFUSED
 from .dispatch_planner import (
     ActionDispatchPlan,
     plan_action_dispatch,
@@ -213,7 +214,28 @@ class SceneRunnerService:
         the operator just kicked off. The supplied dict must already be in
         canonical form (validated via ``_canonical_actions``); the runner
         does not re-validate.
+
+        Refused while the group numbers are being changed: the scene would
+        address nodes that do not know their new number yet.
         """
+        gate = getattr(self.controller, "group_change_gate", None)
+        if gate is None:
+            return self._run(scene_key, progress_cb=progress_cb, scene=scene)
+        if not gate.enter_scene():
+            logger.warning("RaceLink: scene %r not started: %s", scene_key, SCENE_REFUSED)
+            return SceneRunResult(scene_key=scene_key, ok=False, error=SCENE_REFUSED)
+        try:
+            return self._run(scene_key, progress_cb=progress_cb, scene=scene)
+        finally:
+            gate.leave_scene()
+
+    def _run(
+        self,
+        scene_key: str,
+        *,
+        progress_cb: Optional[Callable[[Dict[str, Any]], None]],
+        scene: Optional[Dict[str, Any]],
+    ) -> SceneRunResult:
         run_started_ms = self._clock_ms()
         if scene is None:
             scene = self.scenes_service.get(scene_key)

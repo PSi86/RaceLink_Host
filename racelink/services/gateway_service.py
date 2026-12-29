@@ -37,7 +37,8 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from typing import Optional
 
-from ..domain import create_device, default_device_name, get_dev_type_info
+from ..domain import create_device, default_device_name, get_dev_type_info, state_scope
+from ..domain.group_numbers import group_exists
 from ..protocol import opcode_name as protocol_opcode_name
 from ..protocol import request_direction, response_opcode, response_policy, rules as protocol_rules
 from ..transport.broadcast_fanout import broadcast_fanout, resolve_broadcast_transports
@@ -1801,6 +1802,7 @@ class GatewayService:
                 self.handle_ack_event(ev)
             elif int(opc) == int(LP.OPC_STATUS) and ev.get("reply") == "STATUS_REPLY":
                 sender3_hex = self.controller._to_hex_str(ev.get("sender3"))
+                answering = None
                 with self._state_lock():
                     dev = self.controller.getDeviceFromAddress(sender3_hex) if sender3_hex else None
                     if dev:
@@ -1852,6 +1854,10 @@ class GatewayService:
                                 ev.get("host_rssi"),
                                 ev.get("host_snr"),
                             )
+                            answering = dev
+                if answering is not None and answering.group_pending:
+                    # It is back in range and has missed its new number.
+                    self._queue_group_restore(answering, ev.get("gateway_id"))
             elif int(opc) == int(LP.OPC_GET_CONFIG) and ev.get("reply") == "GET_CONFIG_REPLY":
                 # Pending-registry match above already handed the parsed
                 # event to the waiting ``ConfigService.read_config``
@@ -1888,7 +1894,8 @@ class GatewayService:
                         dev.update_from_identify(
                             ev.get("version"),
                             ev.get("caps"),
-                            ev.get("groupId"),
+                            # A number without a group is no group to join.
+                            ev.get("groupId") if self._group_exists(ev.get("groupId")) else 0,
                             mac6,
                             ev.get("host_rssi"),
                             ev.get("host_snr"),
@@ -2013,7 +2020,7 @@ class GatewayService:
             grp_nid = str(getattr(grp, "network_id", "") or "")
             if grp_nid and grp_nid != new_nid:
                 old_group_name = str(getattr(grp, "name", "") or "")
-                dev.groupId = 0
+                dev.move_to_group(0)
                 left_group = True
 
         dev.network_id = new_nid
@@ -2094,6 +2101,8 @@ class GatewayService:
         is_known_device: bool,
         gateway_id: Optional[str] = None,
     ) -> None:
+        """A node has said which group it is in. Send it the stored one if that
+        is another."""
         if not is_known_device or not dev:
             return
 
@@ -2103,31 +2112,27 @@ class GatewayService:
             # swallow-ok: malformed groupId in IDENTIFY reply -> treat as "unconfigured"
             node_group = 0
 
-        if node_group != 0:
-            return
+        with self._state_lock():
+            if not self._group_exists(dev.groupId):
+                dev.move_to_group(0)
+            stored_group = int(dev.groupId) & 0xFF
+            if stored_group == node_group:
+                dev.group_pending = False
+                return
+            if stored_group == 0 and not dev.group_pending:
+                # The host knows no group for this node, and the node reports a
+                # number that is not in use. Nothing to correct.
+                return
+            if node_group != 0:
+                dev.group_pending = True
+            # else: it has just been switched on, the everyday case.
+        self._queue_group_restore(dev, gateway_id)
 
-        try:
-            stored_group = int(getattr(dev, "groupId", 0) or 0) & 0xFF
-        except Exception:
-            logger.debug("RaceLink: unreadable stored groupId on %r", getattr(dev, "addr", "?"), exc_info=True)
-            stored_group = 0
+    def _group_exists(self, number) -> bool:
+        return group_exists(self.controller.group_repository.list(), number)
 
-        try:
-            group_count = len(self.controller.group_repository.list())
-        except Exception:
-            logger.debug("RaceLink: group_repository length unavailable", exc_info=True)
-            group_count = 0
-
-        if stored_group >= group_count:
-            stored_group = 0
-            try:
-                dev.groupId = 0
-            except Exception:
-                logger.debug("RaceLink: could not reset invalid groupId on %r", getattr(dev, "addr", "?"), exc_info=True)
-
-        if stored_group == node_group:
-            return
-
+    def _queue_group_restore(self, dev, gateway_id: Optional[str]) -> None:
+        """Send ``dev`` its stored group, now or when the search is over."""
         mac = str(getattr(dev, "addr", "") or "").upper()
         if not mac:
             return
@@ -2139,7 +2144,7 @@ class GatewayService:
                 for waiting in listening:
                     waiting[mac] = (dev, gateway_id)
                 return
-        self._start_group_restore(dev, mac, stored_group, gateway_id)
+        self._start_group_restore(dev, mac, gateway_id)
 
     def _holds_covering(self, gateway_id) -> list[dict[str, tuple]]:
         """The searches that listen on ``gateway_id``. Needs
@@ -2151,8 +2156,8 @@ class GatewayService:
 
     @contextmanager
     def hold_group_restores(self, gateway_id: Optional[str] = None):
-        """Collect known nodes that report "no group" while a search listens
-        on ``gateway_id``, or on all gateways.
+        """Collect known nodes that are not in their group while a search or a
+        status query listens on ``gateway_id``, or on all gateways.
 
         Yields a dict, keyed by MAC, of the nodes waiting for their group. They
         are sent it on exit, except those that were given a group meanwhile
@@ -2178,9 +2183,8 @@ class GatewayService:
                     else:
                         due[mac] = (dev, heard_on)
             for mac, (dev, heard_on) in due.items():
-                stored_group = int(getattr(dev, "groupId", 0) or 0) & 0xFF
-                if stored_group:
-                    self._start_group_restore(dev, mac, stored_group, heard_on)
+                if dev.group_pending or dev.groupId:
+                    self._start_group_restore(dev, mac, heard_on)
 
     def forget_group_restore(self, mac: str) -> None:
         """The search has given this node a group itself."""
@@ -2188,7 +2192,7 @@ class GatewayService:
             for _listens_on, waiting in self._group_restore_holds:
                 waiting.pop(str(mac or "").upper(), None)
 
-    def _start_group_restore(self, dev, mac: str, stored_group: int, gateway_id) -> None:
+    def _start_group_restore(self, dev, mac: str, gateway_id) -> None:
         # Stage 2 Part 3: cooldown keyed by (gateway_id, mac) so an
         # auto-restore on gateway-A doesn't suppress a parallel
         # restore on gateway-B for the same MAC (degenerate but
@@ -2203,13 +2207,14 @@ class GatewayService:
         # the worker; on failure we mark the device offline so the UI shows
         # the mismatch instead of silently masking it.
         self._mark_auto_reassign(mac, gateway_id=gateway_id)
-        self._spawn_auto_reassign_worker(dev, stored_group=stored_group)
+        self._spawn_auto_reassign_worker(dev, stored_group=int(dev.groupId) & 0xFF)
 
     def _spawn_auto_reassign_worker(self, dev, *, stored_group: int) -> None:
         """Submit ``setNodeGroupId(wait_for_ack=True)`` to the bounded
         auto-restore executor. The executor caps concurrency at 8
         workers (see ``__init__``) and reuses threads across submits."""
         def _worker():
+            was_pending = dev.group_pending
             try:
                 ok = self.controller.setNodeGroupId(
                     dev, forceSet=True, wait_for_ack=True
@@ -2227,6 +2232,7 @@ class GatewayService:
                     getattr(dev, "addr", "?"),
                     stored_group,
                 )
+                dev.group_pending = True
                 try:
                     with self._state_lock():
                         dev.mark_offline("Auto-restore SET_GROUP timeout")
@@ -2235,6 +2241,13 @@ class GatewayService:
                         "RaceLink: failed to mark %s offline after auto-restore timeout",
                         getattr(dev, "addr", "?"),
                     )
+            if dev.group_pending != was_pending:
+                try:
+                    self.controller.save_to_db({}, scopes={state_scope.NONE})
+                except Exception:
+                    # Only the flag is affected, and hearing from the node
+                    # corrects it.
+                    logger.warning("RaceLink: saving the group state failed", exc_info=True)
 
         mac_key = self._normalize_mac_key(getattr(dev, "addr", "") or "")
         with self._auto_reassign_lock:

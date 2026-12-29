@@ -39,7 +39,7 @@ class FakeGateway:
         self.installed = True
         self.last_install_transport = transport
 
-    def hold_group_restores(self):
+    def hold_group_restores(self, _gateway_id=None):
         return contextlib.nullcontext({})
 
     def forget_group_restore(self, mac):
