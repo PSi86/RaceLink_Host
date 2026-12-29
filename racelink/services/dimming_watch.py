@@ -8,6 +8,8 @@ its status, and the watch asks for that.
 It asks when nobody needs the radio, because a node that is answering does not
 hear the next message: not while a scene or a task runs, not right after another
 message, and not during a race. And only while somebody looks at the page.
+The page learns at once that a state is unknown: until the answer there can be
+a whole race.
 """
 
 from __future__ import annotations
@@ -46,6 +48,7 @@ class DimmingWatch:
         self._due: Dict[str, float] = {}        # ident of the gateway -> when to ask
         self._last_sent: Dict[str, float] = {}  # ident of the gateway -> last message
         self._last_race = float("-inf")
+        self._tell_page = False
         self._armed: Dict[str, bool] = {}       # MAC -> the armed colour waits for its offset
         self._offset_s: Dict[str, float] = {}   # MAC -> its offset
         self._page_open: Callable[[], bool] = lambda: False
@@ -105,13 +108,14 @@ class DimmingWatch:
     # ---- asking ---------------------------------------------------------
 
     def _unknown(self, dev, over_in_s: float) -> None:
-        dev.dimmed = None
+        news, dev.dimmed = dev.dimmed is not None, None
         transport = self.controller.transport_for_device(dev.addr)
         ident = self._ident(getattr(transport, "ident_mac", None))
         if not ident or self._stop.is_set():
             return
         with self._lock:
             self._due[ident] = max(self._due.get(ident, 0), self._clock() + over_in_s + SETTLE_S)
+            self._tell_page |= news
             if self._thread is None:
                 self._thread = threading.Thread(target=self._run, name="rl-dimming-watch", daemon=True)
                 self._thread.start()
@@ -119,13 +123,21 @@ class DimmingWatch:
     def _run(self) -> None:
         while not self._stop.wait(POLL_S):
             try:
+                self.tell_page()
                 self.ask_if_free()
             except Exception:
                 logger.exception("RaceLink: asking for the dimming failed")
             with self._lock:
-                if not self._due:
+                if not self._due and not self._tell_page:
                     self._thread = None
                     return
+
+    def tell_page(self) -> None:
+        """Once for all devices of a message."""
+        with self._lock:
+            news, self._tell_page = self._tell_page, False
+        if news:
+            self._broadcast("refresh", {"what": ["devices"]})
 
     def ask_if_free(self) -> None:
         """One look at the clock: ask the gateways whose time has come."""

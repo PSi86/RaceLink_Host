@@ -106,10 +106,20 @@ class WithARealHost(radio_tests.HostWithRadio):
         self.assertIsNone(self.dev.dimmed)
         self.assertIs(self.other.dimmed, False)
         self.settled(True, False)
-        self.assertTrue(wait_for(lambda: self.told == [("refresh", {"what": ["devices"]})]))
+        refresh = ("refresh", {"what": ["devices"]})
+        self.assertTrue(wait_for(lambda: self.told == [refresh, refresh]), self.told)
         self.fade(100, 1)
         self.assertIsNone(self.dev.dimmed)
         self.settled(False, False)
+
+    def test_the_page_knows_during_a_race_that_it_is_unknown(self):
+        """It showed the state from before the fade until the first answer."""
+        self.host.dimming_watch.on_sent({"opc": int(LP.OPC_SEAT_COLORS), "gateway_id": GW_A})
+        self.fade(50, 1, 2)
+        self.assertTrue(wait_for(lambda: self.told, 1))
+        self.assertEqual((self.dev.dimmed, self.other.dimmed, self.radio.asked), (None, None, 0))
+        self.fade(60, 1, 2)
+        self.assertFalse(wait_for(lambda: len(self.told) > 1, 0.1), "nothing new")
 
     def test_a_fade_the_node_has_missed(self):
         self.radio.deaf = True
