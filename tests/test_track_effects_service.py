@@ -89,6 +89,18 @@ class SeatColorTests(unittest.TestCase):
         self.assertTrue(_service(_Controller([a], [])).send_seat_colors(COLORS))
         self.assertEqual([p[2] for p in a.sent], [0, 0, 6, 6])
 
+    def test_only_the_gateways_of_the_groups_that_show_them(self):
+        """The others would only lose time, 2 s each with old firmware."""
+        a, b = _Transport("net-a"), _Transport("net-b", outcomes=[SendOutcome.timeout()])
+        ctrl = _Controller([a, b], [(1, "net-a"), (2, "net-b")])
+        self.assertTrue(_service(ctrl).send_seat_colors(COLORS, groups=[1]))
+        self.assertEqual((len(a.sent), b.sent, ctrl.notices), (2, [], []))
+
+    def test_no_gateway_for_the_group(self):
+        a = _Transport("net-a")
+        self.assertFalse(_service(_Controller([a], [(1, "net-a"), (2, "net-c")])).send_seat_colors(COLORS, groups=[2]))
+        self.assertEqual(a.sent, [])
+
     def test_no_gateway_or_no_colours(self):
         self.assertFalse(_service(_Controller([], [])).send_seat_colors(COLORS))
         a = _Transport()
@@ -185,6 +197,25 @@ class OldGatewayTests(unittest.TestCase):
         svc.send_seat_colors(COLORS)  # next race: gateway updated meanwhile
         svc.send_track_fx(0, groups=[1], level=50, duration_ms=1000)
         self.assertEqual(_ranges(old), [(1, 1)])
+
+    def test_an_old_gateway_is_not_asked_before_every_race(self):
+        old = _Transport("net-a", outcomes=[SendOutcome.timeout()] * 9)
+        ctrl = _Controller([old], [(1, "net-a")])
+        svc = _service(ctrl)
+        for _race in range(5):
+            self.assertFalse(svc.send_seat_colors(COLORS))
+            self.assertFalse(svc.send_track_fx(0, groups=[1], level=50, duration_ms=1000))
+        self.assertEqual(len(old.sent), 2)
+        # Connected again, for example after a firmware update.
+        ctrl.transports[0] = again = _Transport("net-a")
+        self.assertTrue(svc.send_seat_colors(COLORS))
+        self.assertEqual(len(again.sent), 2)
+
+    def test_lost_answers_with_a_good_race_between_them(self):
+        lost, ok = SendOutcome.timeout(), SendOutcome.success()
+        a = _Transport("net-a", outcomes=[lost, ok, ok, lost, ok, ok])
+        svc = _service(_Controller([a], [(1, "net-a")]))
+        self.assertEqual([svc.send_seat_colors(COLORS) for _race in range(4)], [False, True, False, True])
 
     def test_operator_is_told_once(self):
         old = _Transport("net-a", outcomes=[SendOutcome.timeout(), SendOutcome.timeout()])

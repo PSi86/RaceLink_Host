@@ -7,7 +7,8 @@ repeated, because an effect ends by itself on the node.
 
 Public API:
 
-* ``send_seat_colors(colors)`` -- the pilots' colours by seat, before a race.
+* ``send_seat_colors(colors, groups=...)`` -- the seats' colours, before a race,
+  to the gateways of the groups that will show them.
 * ``send_track_fx(seat, groups=... | lap_range=..., level=..., duration_ms=...)``
   -- one effect in the colour of ``seat``.
 
@@ -16,8 +17,9 @@ Both return ``True`` if at least one gateway sent the packets.
 Gateways with older firmware drop unknown opcodes without an answer, and every
 send would block until ``SEND_OUTCOME_TIMEOUT_S`` (since protocol 2.2 they
 refuse them). The seat colours therefore
-serve as a probe: a gateway that does not answer gets no track effects until
-the colours are sent again before the next race.
+serve as a probe: a gateway that does not answer gets no track effects in this
+race. After a second race without an answer it is not asked again until it has
+been connected again, which it is after a firmware update.
 """
 
 from __future__ import annotations
@@ -35,6 +37,10 @@ from ..transport.send_retry import RETRY_DELAY_S, send_when_free
 
 logger = logging.getLogger(__name__)
 
+#: How many races in a row a gateway is asked without an answer. Not only once:
+#: the answer of a gateway that knows the messages can get lost, too.
+_PROBES = 2
+
 
 class TrackEffectsService:
     def __init__(self, controller, *, first_table: Optional[int] = None,
@@ -50,12 +56,17 @@ class TrackEffectsService:
         tag = random.randrange(256) if first_tag is None else first_tag & 0xFF
         self._tags = [tag] * LP.TRACK_FX_MAX_SEATS
         self._silent: "weakref.WeakSet[Any]" = weakref.WeakSet()
+        self._probes_lost: "weakref.WeakKeyDictionary[Any, int]" = weakref.WeakKeyDictionary()
         self._reported: "weakref.WeakSet[Any]" = weakref.WeakSet()
 
     # -- public API ----------------------------------------------------------
 
-    def send_seat_colors(self, colors: Sequence[int]) -> bool:
-        """Send the pilots' colours (``0xRRGGBB``, index = seat) to all nodes."""
+    def send_seat_colors(self, colors: Sequence[int], *, groups: Optional[Iterable[int]] = None) -> bool:
+        """Send the seats' colours (``0xRRGGBB``, index = seat).
+
+        ``groups``: which groups will play effects in this race. Only their
+        gateways send the colours; ``None`` = all gateways.
+        """
         table_colors = tuple(int(c) & 0xFFFFFF for c in colors)[:LP.TRACK_FX_MAX_SEATS]
         if not table_colors:
             return False
@@ -65,7 +76,11 @@ class TrackEffectsService:
                 self._table = (self._table + 1) & 0x0F
             table = self._table
 
-        transports = list(getattr(self.controller, "transports", None) or [])
+        if groups is None:
+            transports = list(getattr(self.controller, "transports", None) or [])
+        else:
+            transports = list(self._ranges_by_transport({int(g) for g in groups}))
+        transports = [t for t in transports if self._probes_lost.get(t, 0) < _PROBES]
         for transport in transports:
             self._silent.discard(transport)
 
@@ -75,7 +90,11 @@ class TrackEffectsService:
                 table=table, first=first, colors=table_colors[first:first + step])
             for first in range(0, len(table_colors), step)
         ]
-        return self._run({t: sends for t in transports}, label="seat colours")
+        sent = self._run({t: sends for t in transports}, label="seat colours")
+        for transport in transports:
+            self._probes_lost[transport] = (
+                self._probes_lost.get(transport, 0) + 1 if transport in self._silent else 0)
+        return sent
 
     def send_track_fx(
         self,
@@ -183,7 +202,7 @@ class TrackEffectsService:
         gateway = getattr(transport, "ident_mac", None) or "?"
         logger.warning(
             "Gateway %s did not answer a track effect packet. It gets no track "
-            "effects until the next race. Its firmware may be too old.", gateway,
+            "effects in this race. Its firmware may be too old.", gateway,
         )
         if transport not in self._reported:
             self._reported.add(transport)
