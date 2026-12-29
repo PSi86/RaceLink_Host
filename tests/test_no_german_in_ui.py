@@ -16,8 +16,8 @@ Two layers of detection:
    false positives down — generic Latin tokens that happen to be
    German cognates (e.g. ``alarm``, ``information``) are excluded.
 
-Files scanned: HTML pages and JS in ``racelink/`` plus a few CSS
-comments. Tests in ``tests/`` and the auto-generated proto module are
+Files scanned: the sources of the page in ``frontend/`` and the Python
+modules whose texts reach it. Tests in ``tests/`` and the auto-generated proto module are
 excluded — translation is a UI concern, not a regression-test concern,
 and proto comments are mechanically generated.
 """
@@ -35,20 +35,19 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 # plan filename which contains the word "szenen" (German plural of
 # scene) for historical reasons.
 SCAN_GLOBS = (
-    "racelink/pages/*.html",
-    "racelink/static/*.js",
-    "racelink/static/*.css",
+    "frontend/index.html",
+    "frontend/src/**/*.vue",
+    "frontend/src/**/*.ts",
+    "racelink/*.py",
     "racelink/services/*.py",
     "racelink/web/*.py",
     "racelink/transport/*.py",
     "racelink/domain/*.py",
-    "controller.py",
 )
 
 # Files we deliberately skip even within the globs above.
 SKIP_FILES = {
     "racelink/racelink_proto_auto.py",  # auto-generated
-    "racelink/static/vendor",  # third-party (Sortable.min.js etc.)
 }
 
 GERMAN_LETTERS = re.compile(r"[äöüÄÖÜß]")
@@ -84,6 +83,11 @@ def _scan_files():
 
 
 class NoGermanInUITests(unittest.TestCase):
+
+    def test_every_pattern_finds_files(self):
+        """The page moved to ``frontend/`` once, and this test went on without
+        reading any of it."""
+        self.assertEqual([glob for glob in SCAN_GLOBS if not any(ROOT.glob(glob))], [])
 
     def test_no_german_letters_in_ui_assets(self):
         """The umlaut / ß family is the cheapest indicator of German
