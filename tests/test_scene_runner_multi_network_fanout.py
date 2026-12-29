@@ -33,6 +33,9 @@ import unittest
 from racelink.domain.models import RL_Device, RL_DeviceGroup, RL_Network
 from racelink.services.control_service import ControlService
 from racelink.services.gateway_service import GatewayService
+from racelink.transport.gateway_events import TX_REJECT_TXPENDING
+from racelink.transport.gateway_serial import SendOutcome
+from racelink.transport.broadcast_fanout import BroadcastTarget
 
 
 class _FakeTransport:
@@ -372,6 +375,41 @@ class FallbackTests(unittest.TestCase):
         )
         cs.send_group_preset(group_id=1, flags=0xC0, preset_id=2, brightness=64)
         self.assertEqual(len(t.preset_calls), 1)
+
+
+class OneGatewayRefusesTests(unittest.TestCase):
+    """A group message to two networks, one gateway refuses it."""
+
+    def _services(self):
+        nets = [RL_Network(name="A", gateway_mac="GW-A"), RL_Network(name="B", gateway_mac="GW-B")]
+        devices = [
+            RL_Device(addr, 1, name, groupId=1, network_id=net.id, brightness=5)
+            for addr, name, net in (("AABBCCDDEE01", "a", nets[0]), ("AABBCCDDEE02", "b", nets[1]))
+        ]
+        transports = [_FakeTransport("GW-A"), _FakeTransport("GW-B")]
+        refused = SendOutcome.rejected(TX_REJECT_TXPENDING)
+        for kind in ("send_preset", "send_control", "send_offset"):
+            setattr(transports[0], kind, lambda **kwargs: SendOutcome.success())
+            setattr(transports[1], kind, lambda **kwargs: refused)
+        _, _, service = _make_services(
+            transports=transports, networks=nets, groups=[], devices=devices,
+        )
+        return service, devices, BroadcastTarget.from_ids([net.id for net in nets])
+
+    def test_is_a_failure_and_only_the_reached_network_shows_the_new_state(self):
+        params = {"presetId": 9, "mode": 8, "brightness": 77}
+        for kind in ("send_wled_preset", "send_control"):
+            with self.subTest(kind):
+                service, devices, target = self._services()
+                ok = getattr(service, kind)(targetGroup=1, params=params, target=target)
+                self.assertIs(ok, False)
+                self.assertEqual([d.brightness for d in devices], [77, 5])
+
+    def test_offset_is_a_failure(self):
+        service, _, target = self._services()
+        self.assertIs(
+            service.send_offset(targetGroup=1, mode="explicit", offset_ms=10, target=target), False,
+        )
 
 
 if __name__ == "__main__":  # pragma: no cover

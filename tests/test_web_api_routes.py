@@ -10,6 +10,8 @@ import unittest
 
 from tests._flask_stub import install_flask
 from racelink.domain import RL_Device, RL_DeviceGroup, RL_Dev_Type
+from racelink.transport.gateway_events import TX_REJECT_TXPENDING
+from racelink.transport.gateway_serial import SendOutcome
 
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -327,11 +329,8 @@ class GroupsRenameDeleteValidationTests(unittest.TestCase):
         self.assertIn("static", payload["error"])
 
 
-class DevicesControlRoutesTests(unittest.TestCase):
-    """B2: ``api_devices_control`` previously called the renamed-away
-    ``sendGroupControl`` (always ``AttributeError`` → 500). Verify it
-    now calls ``sendGroupPreset`` and that ``changed`` reflects the
-    underlying boolean rather than blindly counting attempts."""
+class _ControlRouteCase(unittest.TestCase):
+    """Context and request helpers for the routes that send to nodes."""
 
     def _make_ctx(self, *, group_send_returns: bool = True,
                   device_send_returns: bool = True):
@@ -385,6 +384,13 @@ class DevicesControlRoutesTests(unittest.TestCase):
         handler = self.bp.routes[(path, ("POST",))]
         return handler()
 
+
+class DevicesControlRoutesTests(_ControlRouteCase):
+    """B2: ``api_devices_control`` previously called the renamed-away
+    ``sendGroupControl`` (always ``AttributeError`` → 500). Verify it
+    now calls ``sendGroupPreset`` and that ``changed`` reflects the
+    underlying boolean rather than blindly counting attempts."""
+
     def test_group_path_calls_sendGroupPreset_not_sendGroupControl(self):
         """B2 stale-rename fix: the route used to call ``sendGroupControl``
         which no longer exists, so every group-control POST returned 500.
@@ -413,6 +419,7 @@ class DevicesControlRoutesTests(unittest.TestCase):
         self.assertTrue(result["ok"])
         self.assertEqual(result["changed"], 0,
                          "transport-failure must surface as changed=0")
+        self.assertEqual(ctx.sse.master.snapshots, [], "nothing was sent")
 
     def test_device_path_propagates_failure_into_changed(self):
         """Same B2 contract on the per-device path: a False return from
@@ -438,6 +445,48 @@ class DevicesControlRoutesTests(unittest.TestCase):
         payload, status = result
         self.assertEqual(status, 400)
         self.assertIn("groupId", payload["error"])
+
+
+class ConfigRouteTests(_ControlRouteCase):
+    """``POST /api/config`` reports what became of the message.
+
+    It used to answer ``ok: true`` even when the gateway had refused it."""
+
+    def _post_config(self, outcome):
+        ctx = self._make_ctx()
+        ctx.rl_instance.sendConfig = lambda **kwargs: outcome
+        self._register(ctx)
+        self.events = []
+        ctx.sse.master.set = lambda **kwargs: self.events.append(kwargs)
+        return self._post("/api/config", {"mac": "112233445566", "option": 0x81, "data0": 1})
+
+    def test_sent_message_is_ok(self):
+        payload = self._post_config(SendOutcome.success())
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["sent"], 1)
+        self.assertEqual(self.events, [{"last_event": "CONFIG_SENT"}])
+
+    def test_refused_message_is_an_error(self):
+        payload, status = self._post_config(SendOutcome.rejected(TX_REJECT_TXPENDING))
+        self.assertEqual(status, 502)
+        self.assertFalse(payload["ok"])
+        self.assertIn("refused", payload["error"])
+        self.assertIn("txPending", payload["error"])
+        self.assertEqual(self.events, [])
+
+    def test_missing_answer_of_the_gateway_is_an_error(self):
+        payload, status = self._post_config(SendOutcome.timeout())
+        self.assertEqual(status, 502)
+        self.assertFalse(payload["ok"])
+        self.assertIn("did not confirm", payload["error"])
+        self.assertEqual(self.events, [])
+
+    def test_missing_gateway_is_an_error(self):
+        payload, status = self._post_config(None)
+        self.assertEqual(status, 502)
+        self.assertFalse(payload["ok"])
+        self.assertIn("no gateway", payload["error"])
+        self.assertEqual(self.events, [])
 
 
 class _RecordingSse:
