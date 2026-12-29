@@ -63,6 +63,21 @@ class WhoAnswersTests(SearchTests):
         # The second round has brought one more, the third none.
         self.assertEqual(len(radio.questions()), 3)
 
+    def test_every_round_counts(self):
+        """A node heard in the first round only is a result like any other."""
+        radio = self.attach({NODE_1: 0, NODE_2: 0})
+        answer = radio.send_get_devices
+
+        def heard_once(*args, **kwargs):
+            outcome = answer(*args, **kwargs)
+            radio.nodes.pop(NODE_1, None)
+            return outcome
+
+        radio.send_get_devices = heard_once
+        result = self.search()
+        self.assertEqual(len(radio.questions()), 2)
+        self.assertEqual((result["found"], len(result["nodes"])), (2, 2))
+
     def test_it_stops_when_nobody_new_answers(self):
         radio = self.attach({NODE_1: 0, NODE_2: 7})
         self.search()
