@@ -195,8 +195,9 @@ export interface Device {
   presetId: number
   effectId: number
   brightness: number
-  /** The node's last status said that a global fade dims it. */
-  dimmed?: boolean
+  /** Whether a global fade dims the node, as its last status said. ``null``
+   *  after a message that may have changed it. */
+  dimmed?: boolean | null
   voltage_mV: number
   node_rssi: number
   node_snr: number

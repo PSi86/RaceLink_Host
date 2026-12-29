@@ -87,9 +87,9 @@ class RL_Device:
         #          was carried in the same wire byte as presetId before the
         #          2026-04-25 rename, but the semantics differ).
         self.flags: int = int(flags) & RL_FLAGS_STATE_MASK
-        # The node's last status said that a global fade dims it, and no colour
-        # that ends the dimming was sent since. Never set by the host itself.
-        self.dimmed: bool = False
+        # Whether a global fade dims the node, as its last status said. ``None``
+        # after a message that may have changed it (services/dimming_watch.py).
+        self.dimmed: Optional[bool] = False
         self.presetId: int = int(presetId) & 0xFF
         self.effectId: int = int(effectId) & 0xFF
         self.brightness: int = int(brightness) & 0xFF

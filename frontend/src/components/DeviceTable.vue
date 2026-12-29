@@ -444,6 +444,13 @@ function onRowSelect(addr: string, ev: Event) {
           >
             dimmed
           </span>
+          <span
+            v-else-if="row.original.dimmed === null && row.original.online"
+            class="tag off"
+            title="A Global Fade or a colour was sent. Whether the device is dimmed now shows with its next status, which the host asks for when the radio is free."
+          >
+            dimmed?
+          </span>
         </td>
         <td>{{ row.original.voltage_mV }}</td>
         <td>{{ row.original.node_rssi }}</td>

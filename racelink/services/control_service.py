@@ -20,7 +20,7 @@ import logging
 from typing import Optional
 
 from ..domain import USER_FLAG_KEYS, build_flags_byte
-from ..domain.flags import RL_FLAG_KEEP_DIMMING, RL_FLAGS_STATE_MASK
+from ..domain.flags import RL_FLAG_ARM_ON_SYNC, RL_FLAGS_STATE_MASK
 from ..transport import mac_last3_from_hex
 from ..transport.broadcast_fanout import (
     broadcast_fanout,
@@ -178,12 +178,16 @@ class ControlService:
 
         return False, reached
 
-    @staticmethod
-    def _note_flags_sent(device, flags: int) -> None:
-        """Mirror the flags of a colour message onto the device it went to."""
+    def _note_flags_sent(self, device, flags: int, *, can_wait: bool = True) -> None:
+        """Mirror the flags of a colour message onto the device it went to.
+
+        ``can_wait``: whether the node arms the message if it says so. It does
+        not with a WLED preset, that is applied at once.
+        """
         device.flags = int(flags) & RL_FLAGS_STATE_MASK
-        if not int(flags) & RL_FLAG_KEEP_DIMMING:
-            device.dimmed = False
+        watch = getattr(self.controller, "dimming_watch", None)
+        if watch is not None:
+            watch.colour_sent(device, int(flags) if can_wait else int(flags) & ~RL_FLAG_ARM_ON_SYNC)
 
     @staticmethod
     def _coerce_preset_values(flags, preset_id, brightness, *, fallback=None):
@@ -198,7 +202,7 @@ class ControlService:
             try:
                 if (int(getattr(device, "groupId", 0)) & 0xFF) != group_id or not reached(device):
                     continue
-                self._note_flags_sent(device, flags)
+                self._note_flags_sent(device, flags, can_wait=False)
                 device.presetId = preset_id
                 device.brightness = brightness
             except Exception:
@@ -334,7 +338,7 @@ class ControlService:
         ), "sendDevicePreset"):
             return False
 
-        self._note_flags_sent(target_device, flags_b)
+        self._note_flags_sent(target_device, flags_b, can_wait=False)
         target_device.presetId = preset_b
         target_device.brightness = brightness_b
         logger.debug(
@@ -465,7 +469,7 @@ class ControlService:
         """
         if targetGroup is not None:
             group_b = int(targetGroup) & 0xFF
-            ok, _reached = self._send_to_group(
+            ok, reached = self._send_to_group(
                 group_b,
                 lambda t: t.send_offset(
                     recv3=b"\xFF\xFF\xFF", group_id=group_b,
@@ -474,6 +478,11 @@ class ControlService:
                 target=target,
                 context="sendOffset",
             )
+            watch = getattr(self.controller, "dimming_watch", None)
+            if watch is not None:
+                for device in self.controller.device_repository.list():
+                    if group_b in (255, device.groupId) and reached(device):
+                        watch.offset_sent(device, mode, mode_params)
             return ok
         if targetDevice is not None:
             transport = self._transport_for_device_send(targetDevice, "sendOffset")

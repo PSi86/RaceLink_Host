@@ -7,6 +7,7 @@ from .control_service import ControlService
 from .discovery_service import DiscoveryService
 from .fade_service import FadeService
 from .gateway_service import GatewayService
+from .dimming_watch import DimmingWatch
 from .group_change_gate import GroupChangeGate
 from .group_restore_service import GroupRestoreService
 from .host_wifi_service import HostWifiService
@@ -45,6 +46,7 @@ __all__ = [
     "DiscoveryService",
     "FadeService",
     "GatewayService",
+    "DimmingWatch",
     "GroupChangeGate",
     "GroupRestoreService",
     "HostWifiService",

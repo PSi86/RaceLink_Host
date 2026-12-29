@@ -261,6 +261,9 @@ def create_racelink_web_blueprint(
     group_restore = getattr(runtime.rl_instance, "group_restore_service", None)
     if group_restore is not None:
         group_restore.attach_broadcast(sse.broadcast)
+    dimming_watch = getattr(runtime.rl_instance, "dimming_watch", None)
+    if dimming_watch is not None:
+        dimming_watch.attach_page(sse.has_clients, sse.broadcast)
     # Round 3: same wiring for the missing-transport tracker so the
     # gateway_missing SSE event fans out to the WebUI.
     missing_tracker = getattr(runtime.rl_instance, "missing_transport_tracker", None)

@@ -402,6 +402,11 @@ class SSEBridge:
             for q in dead:
                 self._clients.discard(q)
 
+    def has_clients(self) -> bool:
+        """True while a page is open somewhere."""
+        with self._clients_lock:
+            return bool(self._clients)
+
     def rebind_transport(self, rl_instance) -> None:
         """Drop the cached transport-hook state and re-install on every
         currently-attached transport.
@@ -603,8 +608,7 @@ class SSEBridge:
         if not reply:
             return
 
-        with self._clients_lock:
-            has_clients = bool(self._clients)
+        has_clients = self.has_clients()
         # Live device-list updates: every reply that mutates a device
         # row's content (ACK applies a config change, STATUS_REPLY
         # refreshes RSSI/SNR/voltage/last_seen_ts, IDENTIFY_REPLY can

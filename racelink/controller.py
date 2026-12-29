@@ -26,6 +26,7 @@ from racelink.services import (
     DiscoveryService,
     FadeService,
     GatewayService,
+    DimmingWatch,
     GroupChangeGate,
     GroupRestoreService,
     OnboardingService,
@@ -242,6 +243,7 @@ class RaceLink_Host:
             self, self.discovery_service, self.gateway_service, self.status_service,
         )
         self.group_change_gate = GroupChangeGate()
+        self.dimming_watch = DimmingWatch(self, self.status_service)
         # Stage 3 Part D: gateway bind-state machine. Wired up here so
         # ``_attach_transport`` can call ``evaluate`` during the boot/
         # reconnect flow; the SSE broadcaster is attached later by the
@@ -1713,6 +1715,7 @@ class RaceLink_Host:
         self._shutdown_called = True
         self._cancel_gateway_retry()
         self.group_restore_service.stop()
+        self.dimming_watch.stop()
         autosync = getattr(self, "eth_autosync_service", None)
         if autosync is not None:
             try:

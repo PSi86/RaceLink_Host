@@ -104,9 +104,12 @@ class FadeService:
         # A straggler must not send after the next scene step has begun.
         abandoned.set()
 
+        watch = getattr(self.controller, "dimming_watch", None)
         for result in results:
             if not result.ok:
                 failed.append((plan[result.transport][0], self._reason(result)))
+            elif watch is not None:
+                watch.fade_sent(result.transport, plan[result.transport][1], level, duration_ms)
         outcome = FadeResult(failed=tuple(failed))
         if outcome.error:
             logger.warning("%s", outcome.error)

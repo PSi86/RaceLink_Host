@@ -10,6 +10,7 @@ import unittest
 
 from racelink.domain.flags import build_flags_byte
 from racelink.services.control_service import ControlService
+from racelink.services.dimming_watch import DimmingWatch
 from racelink.services.dispatch_planner import plan_action_dispatch
 from racelink.services.fade_service import FadeResult
 from racelink.services.scene_cost_estimator import estimate_action
@@ -140,7 +141,9 @@ class PlanTests(unittest.TestCase):
             send_control=lambda **kw: sent.append(kw["flags"]), send_preset=lambda **kw: sent.append(kw["flags"]))
         controller = types.SimpleNamespace(
             transport=transport, transports=[transport], transport_for_group=lambda _g: transport,
+            transport_for_device=lambda _mac: None,
             device_repository=types.SimpleNamespace(list=lambda: [device]))
+        controller.dimming_watch = DimmingWatch(controller, None)
         device = types.SimpleNamespace(addr="AABBCCDDEEFF", groupId=1, flags=0, brightness=0,
                                        effectId=0, presetId=0, dimmed=True)
         service = ControlService(controller, None)
@@ -152,7 +155,7 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(device.flags & 0xC0, 0)
         service.send_control(targetGroup=1, params={"mode": 0, "brightness": 9})
         self.assertEqual(sent[-1] & 0x40, 0)
-        self.assertFalse(device.dimmed)
+        self.assertIsNone(device.dimmed)
 
     def test_flag_bit(self):
         self.assertEqual(build_flags_byte(keep_dimming=True), 0x40)

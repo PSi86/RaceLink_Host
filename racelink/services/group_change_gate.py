@@ -31,6 +31,10 @@ class GroupChangeGate:
         with self._lock:
             self._scenes -= 1
 
+    def is_busy(self) -> bool:
+        with self._lock:
+            return self._changing or bool(self._scenes)
+
     def begin_change(self) -> bool:
         """False while a scene runs or another change is under way."""
         with self._lock:

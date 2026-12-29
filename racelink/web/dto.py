@@ -40,7 +40,7 @@ def serialize_device(dev, *, battery_helper=None):
         "presetId": int(getattr(dev, "presetId", 0) or 0),
         "effectId": int(getattr(dev, "effectId", 0) or 0),
         "brightness": int(getattr(dev, "brightness", 0) or 0),
-        "dimmed": bool(getattr(dev, "dimmed", False)),
+        "dimmed": getattr(dev, "dimmed", False),
         "specials": dict(getattr(dev, "specials", {}) or {}),
         "voltage_mV": voltage_mV,
         "node_rssi": int(getattr(dev, "node_rssi", 0) or 0),

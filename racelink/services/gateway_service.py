@@ -749,6 +749,10 @@ class GatewayService:
             ),
             label="send_sync",
         )
+        watch = getattr(self.controller, "dimming_watch", None)
+        if trigger_armed and watch is not None:
+            for transport in transports:
+                watch.sync_sent(transport)
 
     def send_stream(
         self,
@@ -1601,6 +1605,9 @@ class GatewayService:
         try:
             if hasattr(transport, "add_tx_listener"):
                 transport.add_tx_listener(self.on_transport_tx)
+                watch = getattr(self.controller, "dimming_watch", None)
+                if watch is not None:
+                    transport.add_tx_listener(watch.on_sent)
         except Exception:
             logger.exception("RaceLink: failed to install transport TX listener")
 
