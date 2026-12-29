@@ -6,6 +6,8 @@ import logging
 import time
 from typing import Any
 
+from ..domain.node_cfg_file import load_node_cfg, why_not_for_node
+
 # Diagnostic logger for the broad-except sweep (2026-04-27 cont.).
 # Most error paths in this module accumulate ``results["errors"]`` for
 # the operator-facing toast, which is good for visibility but loses
@@ -241,6 +243,17 @@ class OTAWorkflowService:
             )
 
         return results
+
+    def _check_cfg(self, base_url: str, cfg_info: dict, rl_instance, addr) -> None:
+        """Raise if this ``cfg.json`` must not go to this node."""
+        transport = rl_instance.transport_for_device(addr)
+        by_radio = transport is not None and getattr(transport, "kind", "rf") != "ethernet"
+        reason = why_not_for_node(
+            load_node_cfg(cfg_info["path"]), self.ota.wled_read_cfg(base_url),
+            gateway_mac=str(getattr(transport, "ident_mac", "") or "") if by_radio else "",
+        )
+        if reason:
+            raise RuntimeError(f"nothing was uploaded: {reason}")
 
     def run_firmware_update(
         self,
@@ -498,6 +511,8 @@ class OTAWorkflowService:
                         addr, info.get("mac"), info.get("ver"), info.get("name"),
                     )
 
+                    if cfg_info:
+                        self._check_cfg(base_url, cfg_info, rl_instance, addr)
                     if presets_info:
                         self.ota.wled_upload_file(base_url, presets_info["path"], timeout_s=45.0, dest_name="presets.json")
                     if cfg_info:

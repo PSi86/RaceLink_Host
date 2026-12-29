@@ -492,6 +492,22 @@ class OTAService:
             )
             return False
 
+    def wled_read_cfg(self, base_url: str, attempts: int = 3) -> dict:
+        """The present settings of a node, in the form of its ``cfg.json``."""
+        error: object = None
+        for attempt in range(attempts):
+            if attempt:
+                time.sleep(1.0)
+            try:
+                cfg = json.loads(self.http_get_bytes(f"{base_url}/json/cfg").decode("utf-8"))
+                if isinstance(cfg, dict):
+                    return cfg
+                error = "unexpected answer"
+            except (OSError, ValueError) as ex:
+                # swallow-ok: the next attempt, or the error below.
+                error = ex
+        raise RuntimeError(f"the settings of the device could not be read ({error})")
+
     def wled_download_presets(self, base_url: str, timeout_s: float = 10.0) -> bytes:
         payload = self.http_get_bytes(f"{base_url}/presets.json", timeout_s=timeout_s)
         if not payload:

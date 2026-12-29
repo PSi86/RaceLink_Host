@@ -46,6 +46,7 @@ from ..domain.network_boundary import (
     validate_network_kind_match,
     validate_scene_scope_consistency,
 )
+from ..domain.node_cfg_file import load_node_cfg
 from ..domain.node_config import OPT_FORGET_MASTER, OPT_FORGET_MASTER_OLD, serialize_node_config_schema
 from ..services.config_backup_service import ConfigBackupError
 from ..services import OTAWorkflowService, SpecialsService
@@ -4109,6 +4110,11 @@ def register_api_routes(bp, ctx):
         cfg_info = ota_service.get_upload(str(body.get("cfgId") or "").strip(), expect_kind="cfg") if do_cfg else None
         if do_cfg and not cfg_info:
             return jsonify({"ok": False, "error": "cfg file not uploaded (cfgId)"}), 400
+        if cfg_info:
+            try:
+                load_node_cfg(cfg_info["path"])
+            except (OSError, ValueError) as ex:
+                return jsonify({"ok": False, "error": str(ex)}), 400
 
         try:
             retries = int(body.get("retries") or 3)
