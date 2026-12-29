@@ -91,7 +91,6 @@ class FakeController:
         self.reconciled_groups = []
         self._device_repository = DeviceRepository([self.dev])
         self._group_repository = GroupRepository([object(), object(), object(), object()])
-        self.discovery_active = False
         self._transports = [self.transport]
 
     # Mirror the real controller's pending-config helpers (A3). Tests
@@ -180,9 +179,6 @@ class FakeController:
         # test_network_boundary_enforcement.ReconcileGroupNetworkTests.
         self.reconciled_groups.append(int(group_id))
         return False
-
-    def is_discovery_active(self):
-        return bool(self.discovery_active)
 
     def transport_for_device(self, addr):
         # Default: route via the single test transport so the Stage-3
@@ -717,24 +713,27 @@ class GatewayServiceTests(unittest.TestCase):
 
         self.assertEqual(controller.group_assignments, [("AABBCCDDEEFF", 3, True, True)])
 
-    def test_identify_reply_group_zero_is_paused_during_discovery_task(self):
+    def test_identify_reply_group_zero_waits_until_the_search_has_finished(self):
         controller = FakeController()
         controller.dev.groupId = 3
-        controller.discovery_active = True
         service = GatewayService(controller)
 
-        service.on_transport_event(
-            {
-                "opc": LP.OPC_DEVICES,
-                "reply": "IDENTIFY_REPLY",
-                "mac6": bytes.fromhex("AABBCCDDEEFF"),
-                "groupId": 0,
-                "caps": 1,
-                "version": 7,
-            }
-        )
+        with service.hold_group_restores():
+            service.on_transport_event(
+                {
+                    "opc": LP.OPC_DEVICES,
+                    "reply": "IDENTIFY_REPLY",
+                    "mac6": bytes.fromhex("AABBCCDDEEFF"),
+                    "groupId": 0,
+                    "caps": 1,
+                    "version": 7,
+                }
+            )
+            service._join_auto_restore_workers(timeout=2.0)
+            self.assertEqual(controller.group_assignments, [])
 
-        self.assertEqual(controller.group_assignments, [])
+        service._join_auto_restore_workers(timeout=2.0)
+        self.assertEqual(controller.group_assignments, [("AABBCCDDEEFF", 3, True, True)])
 
     def test_identify_reply_group_zero_skips_invalid_stored_group(self):
         controller = FakeController()

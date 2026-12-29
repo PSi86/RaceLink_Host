@@ -115,8 +115,8 @@ async function onSubmit(ev: Event) {
           <span>Skip offline devices</span>
         </label>
         <p class="text-xs text-muted-foreground">
-          Skipped devices auto-resync on their next IDENTIFY/STATUS reply when they come back online. Leave unchecked to
-          push to every known device now.
+          A skipped device gets its group back on its own when it is switched on or when a gateway is connected. A device
+          that was only out of reach keeps its old group. Leave unchecked to push to every known device now.
         </p>
 
         <p v-if="resultLine" class="text-sm text-muted-foreground">{{ resultLine }}</p>

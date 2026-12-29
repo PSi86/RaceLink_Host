@@ -72,7 +72,19 @@ class DiscoveryService:
           status-service broadcast fan-out (Bug 5). Replies route into
           per-``gateway_id`` registry buckets, so concurrent RX from
           multiple gateways cannot cross-talk.
+
+        Known nodes that answer without a group are sent the group the host has
+        stored for them, unless ``add_to_group`` gives them a new one. This
+        happens after the last answer, so it does not disturb the search. With
+        ``transport`` set the caller decides about that: the channel scan
+        retunes the gateway right after this call.
         """
+        if transport is not None:
+            return self._discover(group_filter, target_device, add_to_group, transport)
+        with self.gateway_service.hold_group_restores():
+            return self._discover(group_filter, target_device, add_to_group, None)
+
+    def _discover(self, group_filter, target_device, add_to_group, transport) -> dict:
         # Resolve the transports to probe (see docstring).
         if transport is not None:
             transports = [transport]
@@ -139,6 +151,7 @@ class DiscoveryService:
                 if not dev:
                     continue
                 dev.groupId = assigned_group
+                self.gateway_service.forget_group_restore(addr)
                 self.controller.setNodeGroupId(dev)
             # First device(s) landing in a network-agnostic group stamp its
             # network (and thus RF/Ethernet kind); see
@@ -233,6 +246,12 @@ class DiscoveryService:
         <total replies across all groups>, "responders": <merged
         set>, "assigned_group": <add_to_group if applied else None>}``.
         """
+        # Held over the whole sweep: a node that got its group back in between
+        # would answer again in its group and be counted twice.
+        with self.gateway_service.hold_group_restores():
+            return self._sweep(group_ids, add_to_group)
+
+    def _sweep(self, group_ids: Iterable[int], add_to_group: int) -> dict:
         merged_responders: set = set()
         total_found = 0
         last_assigned: Optional[int] = None

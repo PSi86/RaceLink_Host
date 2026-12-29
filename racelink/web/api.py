@@ -96,10 +96,11 @@ def _apply_device_meta_updates(
     itself runs lock-free (the transport has its own thread safety).
 
     **2026-04-29 fix.** Already-offline devices skip the SET_GROUP wire
-    send entirely — the host's auto-restore mechanism
-    (``gateway_service._restore_known_device_group``) pushes the new
-    groupId on the device's next IDENTIFY/STATUS reply when it comes
-    back online. Skipping eliminates the 8 s per-offline-device wait
+    send entirely. A node starts without a group, and the host sends it
+    the stored one when it reports that
+    (``gateway_service._restore_known_device_group``). A node that was
+    only out of reach keeps its old group until "Re-sync group config".
+    Skipping eliminates the 8 s per-offline-device wait
     that the operator used to stare at with no UI feedback.
 
     ``progress_cb(index, total, mac, stage, message)`` is invoked
@@ -163,8 +164,7 @@ def _apply_device_meta_updates(
         # previous iteration and complete matches for the *current* one.
         if not was_online:
             # Skip the wire send for already-offline devices. The host-
-            # side groupId is updated; the auto-restore mechanism pushes
-            # SET_GROUP on the device's next reply.
+            # side groupId is updated; the device gets it after its next start.
             skipped_offline += 1
             continue
         try:
@@ -228,11 +228,10 @@ def _iterate_force_groups(
     "Re-sync group config" operator action).
 
     ``skip_offline`` (default ``False``): when ``True``, devices
-    whose ``link_online`` flag is False are skipped entirely. The
-    auto-restore mechanism
-    (:meth:`GatewayService._restore_known_device_group`) pushes
-    SET_GROUP on the device's next IDENTIFY/STATUS reply when it
-    returns. Default is ``False`` — re-sync's operator semantic
+    whose ``link_online`` flag is False are skipped entirely. They get
+    their group when they report that they have none
+    (:meth:`GatewayService._restore_known_device_group`), which is after
+    a restart. Default is ``False`` — re-sync's operator semantic
     is "push to *all* devices, including the flaky ones"; the
     bulk-set sibling defaults to skip-offline because that
     operator semantic is "I'm reorganising; the offline ones
@@ -244,7 +243,7 @@ def _iterate_force_groups(
     (Unconfigured). Mirrors the legacy :meth:`RL.forceGroups`
     behaviour. Runs regardless of ``skip_offline`` — an offline
     device with a stale groupId still gets its in-memory state
-    fixed; auto-restore pushes the correction on its next reply.
+    fixed.
 
     Returns ``{changed, skipped_offline, timed_out, total}``
     matching the bulk-set helper's shape so the same frontend
@@ -2438,9 +2437,8 @@ def register_api_routes(bp, ctx):
         :meth:`SceneService.renumber_group_references`. Static groups
         (currently only "All WLED Nodes") remain undeletable.
 
-        The auto-restore mechanism on the next status reply pushes
-        the new groupIds out to firmware via SET_GROUP — operators
-        don't need to take any further action.
+        Nothing is sent to the devices here. A device that is switched on
+        keeps its old number until "Re-sync group config" or its next start.
         """
         body = request.get_json(silent=True) or {}
         try:

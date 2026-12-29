@@ -34,6 +34,7 @@ import logging
 import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
 from typing import Optional
 
 from ..domain import create_device, default_device_name, get_dev_type_info
@@ -109,6 +110,9 @@ class GatewayService:
         # list (which may include unrelated workers). Keyed by 12-char
         # uppercase MAC hex. See ``wait_for_auto_restore``.
         self._auto_restore_futures_by_mac: dict[str, Future] = {}
+        # One dict per search that is listening right now, see
+        # ``hold_group_restores``. Guarded by ``_auto_reassign_lock``.
+        self._group_restore_holds: list[dict[str, tuple]] = []
         # Per-MAC threading.Event signalling "device sent IDENTIFY_REPLY".
         # Used by OTA to gate "next device starts" on "previous device
         # rebooted and re-registered on RaceLink radio". The event is
@@ -2099,9 +2103,6 @@ class GatewayService:
         if node_group != 0:
             return
 
-        if self._is_discovery_active():
-            return
-
         try:
             stored_group = int(getattr(dev, "groupId", 0) or 0) & 0xFF
         except Exception:
@@ -2127,6 +2128,52 @@ class GatewayService:
         mac = str(getattr(dev, "addr", "") or "").upper()
         if not mac:
             return
+        # A search is listening: sending now would drown the answers of the
+        # other nodes. The node gets its group when the search has finished.
+        with self._auto_reassign_lock:
+            if self._group_restore_holds:
+                for waiting in self._group_restore_holds:
+                    waiting[mac] = (dev, gateway_id)
+                return
+        self._start_group_restore(dev, mac, stored_group, gateway_id)
+
+    @contextmanager
+    def hold_group_restores(self):
+        """Collect known nodes that report "no group" while a search listens.
+
+        Yields a dict, keyed by MAC, of the nodes waiting for their group. They
+        are sent it on exit, except those that were given a group meanwhile
+        (:meth:`forget_group_restore`). When several searches overlap, the last
+        one to finish does that for all of them.
+        """
+        waiting: dict[str, tuple] = {}
+        with self._auto_reassign_lock:
+            self._group_restore_holds.append(waiting)
+        try:
+            yield waiting
+        finally:
+            with self._auto_reassign_lock:
+                # By identity: two empty dicts are equal.
+                self._group_restore_holds = [
+                    h for h in self._group_restore_holds if h is not waiting
+                ]
+                still_listening = bool(self._group_restore_holds)
+                if still_listening:
+                    for mac, entry in waiting.items():
+                        self._group_restore_holds[0].setdefault(mac, entry)
+                due = {} if still_listening else dict(waiting)
+            for mac, (dev, gateway_id) in due.items():
+                stored_group = int(getattr(dev, "groupId", 0) or 0) & 0xFF
+                if stored_group:
+                    self._start_group_restore(dev, mac, stored_group, gateway_id)
+
+    def forget_group_restore(self, mac: str) -> None:
+        """The search has given this node a group itself."""
+        with self._auto_reassign_lock:
+            for waiting in self._group_restore_holds:
+                waiting.pop(str(mac or "").upper(), None)
+
+    def _start_group_restore(self, dev, mac: str, stored_group: int, gateway_id) -> None:
         # Stage 2 Part 3: cooldown keyed by (gateway_id, mac) so an
         # auto-restore on gateway-A doesn't suppress a parallel
         # restore on gateway-B for the same MAC (degenerate but
@@ -2304,16 +2351,6 @@ class GatewayService:
             # raises only if the executor is already in a broken
             # state; nothing useful to do at that point.
             logger.debug("auto-restore executor shutdown raised", exc_info=True)
-
-    def _is_discovery_active(self) -> bool:
-        checker = getattr(self.controller, "is_discovery_active", None)
-        if not callable(checker):
-            return False
-        try:
-            return bool(checker())
-        except Exception:
-            # swallow-ok: best-effort query; when in doubt we assume "no discovery"
-            return False
 
     def _auto_reassign_suppressed(self, mac: str, *, gateway_id: Optional[str] = None) -> bool:
         # Stage 2 Part 3: cooldown key is ``(gateway_id, mac)`` so the

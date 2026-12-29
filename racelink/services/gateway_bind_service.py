@@ -215,6 +215,7 @@ class GatewayBindService:
         *,
         broadcast: Optional[Callable[[str, dict], None]] = None,
         persist: Optional[Callable[[], None]] = None,
+        on_ready: Optional[Callable[[object], None]] = None,
     ):
         self.controller = controller
         self.gateway_service = gateway_service
@@ -227,6 +228,9 @@ class GatewayBindService:
         # spy). Pass ``None`` to skip persistence — tests use that to
         # isolate state machine logic from I/O.
         self._persist = persist
+        # ``on_ready`` gets the transport each time a gateway has settled on
+        # its network: attached, reconnected, retuned or bound by the operator.
+        self._on_ready = on_ready
         self._lock = threading.RLock()
         self._records: dict[str, BindRecord] = {}
 
@@ -330,7 +334,7 @@ class GatewayBindService:
                     self._persist_quietly("network first-contact rf_config adopt")
                 rec.state = BindState.BOUND
                 rec.conflict_fields = []
-                self._broadcast_event(self.EVENT_BOUND, rec)
+                self._announce_bound(rec)
                 return rec
 
             if actual_cfg is None:
@@ -354,13 +358,16 @@ class GatewayBindService:
                     "GET_RF_CONFIG returned no readback (no broadcast)",
                     ident,
                 )
+                # The network is known, only the comparison is open. Older
+                # gateway firmware never answers it and works all the same.
+                self._notify_ready(rec)
                 return rec
 
             diffs = _rf_diff(actual_cfg, rec.rf_config_expected)
             if not diffs:
                 rec.state = BindState.BOUND
                 rec.conflict_fields = []
-                self._broadcast_event(self.EVENT_BOUND, rec)
+                self._announce_bound(rec)
             else:
                 rec.state = BindState.CONFLICT
                 rec.conflict_fields = list(diffs)
@@ -607,6 +614,22 @@ class GatewayBindService:
                 event_name, rec.ident_mac,
             )
 
+    def _announce_bound(self, rec: BindRecord) -> None:
+        self._broadcast_event(self.EVENT_BOUND, rec)
+        self._notify_ready(rec)
+
+    def _notify_ready(self, rec: BindRecord) -> None:
+        """Tell the owner that the gateway can reach the nodes of its network."""
+        transport = self._transport_for(rec.ident_mac)
+        if self._on_ready is None or transport is None:
+            return
+        try:
+            self._on_ready(transport)
+        except Exception:
+            logger.exception(
+                "GatewayBindService: on_ready raised for %s", rec.ident_mac,
+            )
+
     def _persist_quietly(self, why: str) -> None:
         if not self._persist:
             return
@@ -653,7 +676,7 @@ class GatewayBindService:
         rec.conflict_fields = []
         rec.migration_pending = False
         rec.token = uuid.uuid4().hex
-        self._broadcast_event(self.EVENT_BOUND, rec)
+        self._announce_bound(rec)
         return {
             "ok": True,
             "state": rec.state.value,
@@ -677,7 +700,7 @@ class GatewayBindService:
         self._adopt_gateway_config(rec, network)
         rec.token = uuid.uuid4().hex
         self._persist_quietly(f"accept_gateway on {rec.ident_mac}")
-        self._broadcast_event(self.EVENT_BOUND, rec)
+        self._announce_bound(rec)
         return {"ok": True, "state": rec.state.value, "token": rec.token}
 
     def _adopt_gateway_config(self, rec: BindRecord, network) -> None:
@@ -889,7 +912,7 @@ class GatewayBindService:
         rec.conflict_fields = []
         rec.token = uuid.uuid4().hex
         self._persist_quietly(f"create_network({name}) on {rec.ident_mac}")
-        self._broadcast_event(self.EVENT_BOUND, rec)
+        self._announce_bound(rec)
         return {
             "ok": True,
             "state": rec.state.value,
@@ -979,7 +1002,7 @@ class GatewayBindService:
             rec.conflict_fields = []
             self._persist_quietly(f"rebind({network.id}) first-contact adopt")
             rec.token = uuid.uuid4().hex
-            self._broadcast_event(self.EVENT_BOUND, rec)
+            self._announce_bound(rec)
             return {"ok": True, "state": rec.state.value, "token": rec.token}
 
         diffs = _rf_diff(rec.rf_config_actual, rec.rf_config_expected)
@@ -988,7 +1011,7 @@ class GatewayBindService:
             rec.conflict_fields = []
             self._persist_quietly(f"rebind({network.id}) match")
             rec.token = uuid.uuid4().hex
-            self._broadcast_event(self.EVENT_BOUND, rec)
+            self._announce_bound(rec)
             return {"ok": True, "state": rec.state.value, "token": rec.token}
 
         # The settings disagree. ``on_mismatch`` lets the caller settle
@@ -1003,7 +1026,7 @@ class GatewayBindService:
             rec.conflict_fields = []
             self._persist_quietly(f"rebind({network.id}) + retune")
             rec.token = uuid.uuid4().hex
-            self._broadcast_event(self.EVENT_BOUND, rec)
+            self._announce_bound(rec)
             return {
                 "ok": True,
                 "state": rec.state.value,
@@ -1016,7 +1039,7 @@ class GatewayBindService:
             self._adopt_gateway_config(rec, network)
             self._persist_quietly(f"rebind({network.id}) + adopt")
             rec.token = uuid.uuid4().hex
-            self._broadcast_event(self.EVENT_BOUND, rec)
+            self._announce_bound(rec)
             return {"ok": True, "state": rec.state.value, "token": rec.token}
 
         rec.state = BindState.CONFLICT

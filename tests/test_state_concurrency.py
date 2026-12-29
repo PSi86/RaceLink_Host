@@ -68,9 +68,6 @@ class LockAwareController:
     def setNodeGroupId(self, dev, forceSet=False, wait_for_ack=True):
         pass
 
-    def is_discovery_active(self):
-        return False
-
     # A3: real-controller-shaped pending-config helpers backed by a
     # ``threading.Lock`` so the regression test below can race them.
     def __post_init__(self):  # pragma: no cover - kept for documentation

@@ -1,3 +1,4 @@
+import contextlib
 import unittest
 
 from racelink.domain import RL_Device
@@ -37,6 +38,12 @@ class FakeGateway:
         # play either way.
         self.installed = True
         self.last_install_transport = transport
+
+    def hold_group_restores(self):
+        return contextlib.nullcontext({})
+
+    def forget_group_restore(self, mac):
+        pass
 
     def wait_rx_window(self, send_fn, collect_pred=None, fail_safe_s=8.0, *, stop_on_match=False):
         send_fn()

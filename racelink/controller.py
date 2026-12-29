@@ -22,6 +22,7 @@ from racelink.services import (
     ControlService,
     DiscoveryService,
     GatewayService,
+    GroupRestoreService,
     OnboardingService,
     StartblockService,
     StatusService,
@@ -225,6 +226,9 @@ class RaceLink_Host:
         self.startblock_service = StartblockService(self, self.stream_service)
         self.sync_service = SyncService(self, self.gateway_service)
         self.onboarding_service = OnboardingService(self)
+        self.group_restore_service = GroupRestoreService(
+            self, self.discovery_service, self.gateway_service,
+        )
         # Stage 3 Part D: gateway bind-state machine. Wired up here so
         # ``_attach_transport`` can call ``evaluate`` during the boot/
         # reconnect flow; the SSE broadcaster is attached later by the
@@ -234,6 +238,7 @@ class RaceLink_Host:
             controller=self,
             gateway_service=self.gateway_service,
             persist=lambda: self.save_to_db({}, scopes={state_scope.FULL}),
+            on_ready=self.group_restore_service.request,
         )
         # Stage 3 Part E: multi-network RF migration engine. Bound back
         # to the bind service so the post-migration ``re_evaluate``
@@ -305,18 +310,11 @@ class RaceLink_Host:
     def attach_task_manager(self, task_manager) -> None:
         self._task_manager = task_manager
 
-    def is_discovery_active(self) -> bool:
-        task_manager = getattr(self, "_task_manager", None)
-        if task_manager is None:
-            return False
-        try:
-            snap = task_manager.snapshot()
-        except Exception:
-            # swallow-ok: best-effort fallback; caller proceeds with safe default
-            return False
-        if not snap:
-            return False
-        return bool(snap.get("state") == "running" and snap.get("name") == "discover")
+    def is_task_running(self) -> bool:
+        """True while a long-running operator task (search, firmware update,
+        channel change, ...) uses the radio."""
+        task_manager = self._task_manager
+        return bool(task_manager is not None and task_manager.is_running())
 
     @property
     def device_repository(self):
@@ -531,6 +529,9 @@ class RaceLink_Host:
 
     def onStartup(self, _args) -> None:
         self.load_from_db()
+        # The devices are loaded, so a gateway that attaches from here on can be
+        # asked for known nodes that have lost their group.
+        self.group_restore_service.start()
         # First-ever gateway probe runs before the user can interact. Tag it
         # as ``auto`` so a bad outcome stays at WARNING and does not trip the
         # RotorHazard log-to-UI-alert bridge. Auto-retry machinery takes over
@@ -999,6 +1000,7 @@ class RaceLink_Host:
             # No RF bind state machine and no gateway state to probe for
             # Ethernet (constant IDLE) — attach is complete here.
             self._clear_gateway_error()
+            self.group_restore_service.request(transport)
             return bound_id
         # Stage 3 Part D: run the bind state machine. The service
         # probes the gateway's NVS RF config and broadcasts the
@@ -1662,6 +1664,7 @@ class RaceLink_Host:
             return
         self._shutdown_called = True
         self._cancel_gateway_retry()
+        self.group_restore_service.stop()
         autosync = getattr(self, "eth_autosync_service", None)
         if autosync is not None:
             try:

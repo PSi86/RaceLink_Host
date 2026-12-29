@@ -6,6 +6,7 @@ from .config_service import ConfigService
 from .control_service import ControlService
 from .discovery_service import DiscoveryService
 from .gateway_service import GatewayService
+from .group_restore_service import GroupRestoreService
 from .host_wifi_service import HostWifiService
 from .onboarding_service import OnboardingService
 from .ota_service import OTAService
@@ -40,6 +41,7 @@ __all__ = [
     "create_host_wifi_service",
     "DiscoveryService",
     "GatewayService",
+    "GroupRestoreService",
     "HostWifiService",
     "OnboardingService",
     "OTAService",
