@@ -130,11 +130,11 @@ class GroupRestoreService:
                 self._running[ident] = None
 
     def _refresh_status(self, transport) -> None:
-        if not self._wait_until_free(transport):
-            return
-        self.status_service.refresh_network(transport)
-        if self._broadcast is not None:
-            self._broadcast("refresh", {"what": ["devices"]})
+        done = False
+        while not done and self._wait_until_free(transport):
+            done = self.status_service.refresh_network(transport)
+            if self._broadcast is not None:
+                self._broadcast("refresh", {"what": ["devices"]})
 
     def restore(self, transport) -> set[str]:
         """Ask one network until no further known node answers. Returns the

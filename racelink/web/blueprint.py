@@ -277,7 +277,11 @@ def create_racelink_web_blueprint(
             missing_tracker.evaluate_and_arm()
         except Exception:
             logger.exception("missing_transport_tracker.attach_broadcast raised")
-    tasks = TaskManager(broadcaster=sse.broadcast, master_state=sse.master, logger=runtime.logger)
+    status_service = getattr(runtime.rl_instance, "status_service", None)
+    tasks = TaskManager(
+        broadcaster=sse.broadcast, master_state=sse.master, logger=runtime.logger,
+        wait_for_radio=getattr(status_service, "wait_for_refresh", None),
+    )
     sse.attach_task_manager(tasks)
     attach_task_manager = getattr(runtime.rl_instance, "attach_task_manager", None)
     if callable(attach_task_manager):

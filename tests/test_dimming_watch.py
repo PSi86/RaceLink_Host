@@ -6,6 +6,7 @@ afterwards, but not while the radio is needed.
 
 from __future__ import annotations
 
+import threading
 import types
 import unittest
 from unittest import mock
@@ -15,6 +16,7 @@ from racelink.services import dimming_watch
 from racelink.services.dimming_watch import DimmingWatch
 from racelink.transport import LP
 from racelink.transport.broadcast_target import BroadcastTarget
+from racelink.web.tasks import TaskManager
 
 from . import test_group_restore as radio_tests
 from .test_group_restore import GW_A, NODE_1, NODE_2, wait_for
@@ -139,6 +141,46 @@ class WithARealHost(radio_tests.HostWithRadio):
         self.assertEqual((self.dev.dimmed, self.host.dimming_watch._due), (False, {}))
 
 
+class BesideATaskTests(radio_tests.HostWithRadio):
+    """Seen on the bench: a search round got no answer at all, because the nodes
+    were answering the question of the watch, sent just before."""
+
+    def setUp(self):
+        super().setUp()
+        self.known(NODE_1, 1), self.known(NODE_2, 2)
+        self.radio = DimmingRadio(GW_A, {NODE_1: 1})  # the other one is off
+        self.start_host(self.radio)
+        self.assertTrue(self.host.group_restore_service.join())
+        self.radio.asked = 0
+        self.status = self.host.status_service
+        self.tasks = TaskManager(
+            broadcaster=lambda *_a: None, master_state=mock.MagicMock(), wait_for_radio=self.status.wait_for_refresh)
+        self.host.attach_task_manager(self.tasks)
+        self.open_when_it_began = []
+
+    def begin(self):
+        self.tasks.start("discover", lambda: self.open_when_it_began.append(
+            len(self.host.gateway_service._registry_for(GW_A)._broadcast)))
+
+    def test_asks_twice_without_a_task(self):
+        self.assertTrue(self.status.refresh_network(self.radio))
+        self.assertEqual(self.radio.asked, 2)
+
+    def test_the_task_waits_for_the_question_and_no_other_follows(self):
+        send = self.radio.send_get_status
+        self.radio.send_get_status = lambda **kw: (self.begin(), send(**kw))[1]
+        self.assertFalse(self.status.refresh_network(self.radio))
+        self.assertTrue(wait_for(lambda: self.open_when_it_began))
+        self.assertEqual((self.radio.asked, self.open_when_it_began), (1, [0]))
+
+    def test_no_question_beside_a_running_task(self):
+        go_on = threading.Event()
+        self.tasks.start("discover", lambda: go_on.wait(5))
+        self.assertFalse(self.status.refresh_network(self.radio))
+        go_on.set()
+        self.assertEqual(self.radio.asked, 0)
+
+
 class WhenItAsksTests(unittest.TestCase):
     """The clock is set by hand."""
 
@@ -155,12 +197,16 @@ class WhenItAsksTests(unittest.TestCase):
         )
         self.asked = []
         self.watch = DimmingWatch(
-            self.controller, types.SimpleNamespace(refresh_network=lambda _t: self.asked.append(self.now)),
+            self.controller, types.SimpleNamespace(refresh_network=self.refresh),
             clock=lambda: self.now,
         )
         self.watch._thread = object()  # the test asks itself
         self.page = True
         self.watch.attach_page(lambda: self.page, lambda *_a: None)
+
+    def refresh(self, _transport):
+        self.asked.append(self.now)
+        return not self.busy["task"]
 
     def sent(self, opcode):
         self.watch.on_sent({"opc": int(opcode), "gateway_id": GW_A})
@@ -203,6 +249,15 @@ class WhenItAsksTests(unittest.TestCase):
                 self.assertFalse(self.at(10))
                 self.busy[what] = False
                 self.assertTrue(self.at(11))
+
+    def test_again_after_a_task_that_came_in_between(self):
+        self.fade()
+        with mock.patch.object(self.watch, "_free", return_value=True):
+            self.busy["task"] = True  # starts right after the look at the clock
+            self.assertTrue(self.at(5))
+        self.assertFalse(self.at(6))
+        self.busy["task"] = False
+        self.assertEqual([self.at(7), self.at(12)], [True, False])
 
     def test_only_when_somebody_looks(self):
         self.page = False

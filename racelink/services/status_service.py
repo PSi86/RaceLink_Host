@@ -35,6 +35,7 @@ runs in a task-manager worker thread (operator clicks
 from __future__ import annotations
 
 import logging
+import threading
 
 from ..transport import LP, mac_last3_from_hex
 from ..transport.broadcast_fanout import broadcast_fanout, resolve_broadcast_transports
@@ -63,6 +64,8 @@ class StatusService:
     def __init__(self, controller, gateway_service):
         self.controller = controller
         self.gateway_service = gateway_service
+        self._refresh_changed = threading.Condition()
+        self._refreshing = 0  # questions of refresh_network that are out
 
     @property
     def transport(self):
@@ -149,24 +152,44 @@ class StatusService:
             "retried_responders": aggregated_retried_responders,
         }
 
-    def refresh_network(self, transport) -> set[str]:
-        """Find out which nodes of one network are switched on.
+    def refresh_network(self, transport) -> bool:
+        """Find out in the background which nodes of one network are switched on.
 
         For a moment when the host cannot know: after its start, and after a
         configuration was loaded. One question is not enough then. Nobody
         counts as online yet, so :meth:`get_status` would not ask a node again
         whose answer was lost.
+
+        Gives way to a task of the operator and returns ``False`` then: the
+        task waits for the question that is out, see :meth:`wait_for_refresh`,
+        and no further one follows. The answers to both would drown each other.
         """
         heard: set[str] = set()
         for _ in range(rf_timing.SEARCH_MAX_ROUNDS):
             expected = len(self._devices_on_transport(transport))
             if len(heard) >= expected:
                 break
-            answered = self._get_status_broadcast_on_transport(transport, 255)["responders"]
+            with self._refresh_changed:
+                self._refreshing += 1
+            try:
+                # Looked at only now: the task either sees this question, or
+                # is seen here.
+                if self.controller.is_task_running():
+                    return False
+                answered = self._get_status_broadcast_on_transport(transport, 255)["responders"]
+            finally:
+                with self._refresh_changed:
+                    self._refreshing -= 1
+                    self._refresh_changed.notify_all()
             if answered <= heard:
                 break
             heard |= answered
-        return heard
+        return True
+
+    def wait_for_refresh(self, timeout: float = 5.0) -> None:
+        """Wait until no question of :meth:`refresh_network` is out."""
+        with self._refresh_changed:
+            self._refresh_changed.wait_for(lambda: self._refreshing == 0, timeout)
 
     # ---- per-transport broadcast -----------------------------------
 

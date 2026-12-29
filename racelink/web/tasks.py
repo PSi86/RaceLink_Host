@@ -12,7 +12,10 @@ from flask import jsonify
 class TaskManager:
     """Keep track of the single long-running task exposed to the UI."""
 
-    def __init__(self, *, broadcaster, master_state, logger=None):
+    def __init__(self, *, broadcaster, master_state, logger=None, wait_for_radio=None):
+        """``wait_for_radio()``: called by every task before it begins. Returns
+        when the host's own question to the nodes, if one is out, is over."""
+        self._wait_for_radio = wait_for_radio
         self._broadcast = broadcaster
         self._master_state = master_state
         self._logger = logger
@@ -160,6 +163,8 @@ class TaskManager:
                 # boundary in the master detail line; ``state`` itself is
                 # owned by MasterState.apply_gateway_state.
                 self._master_state.set(last_event=f"TASK_{name.upper()}_START")
+                if self._wait_for_radio is not None:
+                    self._wait_for_radio()
                 result = target_fn()
                 self.update(state="done", ended_ts=time.time(), result=result)
                 # Mirror the success path of TX_DONE / device-reply in sse.py:
