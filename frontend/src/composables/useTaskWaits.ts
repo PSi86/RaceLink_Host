@@ -11,7 +11,7 @@ export function useTaskWaits() {
   const gateways = useGatewaysStore()
 
   const networkName = (ident: string) =>
-    gateways.list.find((g) => g.ident_mac === ident)?.network_name || `Gateway ${ident.replace(/:/g, '').slice(-4)}`
+    gateways.get(ident)?.network_name || `Gateway ${ident.replace(/:/g, '').slice(-4)}`
 
   return computed<Array<{ name: string; wait: TaskWait }>>(() =>
     (gateway.task.waits ?? [])

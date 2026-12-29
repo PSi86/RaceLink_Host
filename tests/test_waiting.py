@@ -265,6 +265,16 @@ class ChannelScanWaitTests(Reported):
         for value in ("x", float("nan"), float("inf")):
             self.assertEqual(self.scan(identify_dwell_s=value), 400, value)
 
+    def test_a_channel_does_not_start_with_the_result_of_the_one_before(self):
+        self.attach({NODE_1: 5})
+        self.scan(channel_ids=[1, 2])
+        started = {}
+        for payload in self.sent:
+            meta = payload["meta"]
+            if meta.get("stage") == "dwell" and payload["waits"]:
+                started.setdefault(meta["channel_id"], payload["waits"][0])
+        self.assertEqual({c: (w["answered"], w["done"]) for c, w in started.items()}, {1: (0, False), 2: (0, False)})
+
     def test_the_name_of_the_channel_stays_while_it_listens(self):
         self.attach({NODE_1: 5})
         self.scan()

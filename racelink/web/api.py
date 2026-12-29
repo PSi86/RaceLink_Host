@@ -1433,7 +1433,8 @@ def register_api_routes(bp, ctx):
         ctx.sse.ensure_transport_hooked(ctx.rl_instance)
 
         def _progress(payload):
-            ctx.tasks.update(meta=dict(payload))
+            # What the channel before was waiting for is not true any more.
+            ctx.tasks.update(meta=dict(payload), waits={})
 
         def _runner():
             return scan.scan_region(
