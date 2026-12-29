@@ -50,6 +50,7 @@ from ..domain.node_config import serialize_node_config_schema
 from ..services.config_backup_service import ConfigBackupError
 from ..services import OTAWorkflowService, SpecialsService
 from ..services.group_change_gate import CHANGE_REFUSED
+from ..services.rf_migration_service import _rf_equal
 from ..services.scene_cost_estimator import estimate_scene, lora_parameters
 from ..services.search_result import describe_answers, groups_before
 from ..services.scenes_service import (
@@ -726,6 +727,45 @@ def register_api_routes(bp, ctx):
             },
         })
 
+    def _channel_settings(region, channel_id):
+        """``(rf_config, None)`` of a channel in the table, or ``(None, error)``."""
+        from ..domain.rf_channels import channel_rf_config
+
+        try:
+            number = int(channel_id)
+        except (TypeError, ValueError):
+            return None, "channel_id must be an integer"
+        resolved = channel_rf_config(region, number)
+        if resolved is None:
+            return None, f"unknown channel_id {number} in region {region!r}"
+        return resolved, None
+
+    def _too_close_to_another_network(net, rf_config):
+        """The 400 response if ``net`` must not go to ``rf_config``, else None."""
+        from ..domain.rf_policy import (
+            format_conflict, validate_networks_separation,
+        )
+
+        class _SpecView:
+            """``net`` as it would be, without changing it."""
+
+            def __init__(self, real, rf_config):
+                self._real = real
+                self.rf_config = rf_config
+
+            def __getattr__(self, name):
+                return getattr(self._real, name)
+
+        others = [n for n in ctx.rl_instance.network_repository.list() if n is not net]
+        conflicts = validate_networks_separation([_SpecView(net, rf_config), *others])
+        if not conflicts:
+            return None
+        return jsonify({
+            "ok": False,
+            "error": format_conflict(conflicts[0]),
+            "detail": {"code": "rf_separation", "conflicts": conflicts},
+        }), 400
+
     @bp.route("/api/networks/<network_id>", methods=["PUT"])
     def api_network_update(network_id: str):
         """Stage 4 Block 3: rename a network and/or change its
@@ -740,11 +780,11 @@ def register_api_routes(bp, ctx):
 
         Returns HTTP 400 on validation failure (unknown channel id,
         bad region, separation conflict). Persists on success.
+
+        This changes the record only. While a gateway is attached, use
+        ``/migrate``, which changes the record when the gateway has moved.
         """
-        from ..domain.rf_channels import channel_rf_config, list_channels
-        from ..domain.rf_policy import (
-            format_conflict, validate_networks_separation,
-        )
+        from ..domain.rf_channels import list_channels
 
         rl = ctx.rl_instance
         net_repo = getattr(rl, "network_repository", None)
@@ -791,38 +831,14 @@ def register_api_routes(bp, ctx):
             if new_channel_id is None:
                 new_rf_config = None
             else:
-                try:
-                    ch_id_int = int(new_channel_id)
-                except (TypeError, ValueError):
-                    return jsonify({"ok": False, "error": "channel_id must be an integer"}), 400
-                resolved = channel_rf_config(effective_region, ch_id_int)
-                if resolved is None:
-                    return jsonify({
-                        "ok": False,
-                        "error": f"unknown channel_id {ch_id_int} in region {effective_region!r}",
-                    }), 400
-                new_rf_config = resolved
-        # Speculatively apply on a shallow snapshot so the separation
-        # check sees the would-be state, then run the validator across
-        # every network. Reject before mutating if the policy fails.
+                new_rf_config, error = _channel_settings(effective_region, new_channel_id)
+                if error:
+                    return jsonify({"ok": False, "error": error}), 400
+        # Reject before mutating if the policy fails.
         if new_rf_config is not None:
-            class _SpecView:
-                def __init__(self, real, rf_config):
-                    self._real = real
-                    self.rf_config = rf_config
-
-                def __getattr__(self, name):
-                    return getattr(self._real, name)
-
-            spec = _SpecView(net, new_rf_config)
-            others = [n for n in net_repo.list() if n is not net]
-            conflicts = validate_networks_separation([spec, *others])
-            if conflicts:
-                return jsonify({
-                    "ok": False,
-                    "error": format_conflict(conflicts[0]),
-                    "detail": {"code": "rf_separation", "conflicts": conflicts},
-                }), 400
+            refused = _too_close_to_another_network(net, new_rf_config)
+            if refused:
+                return refused
         # Commit ------------------------------------------------------
         if new_name is not None:
             net.name = new_name
@@ -1043,11 +1059,14 @@ def register_api_routes(bp, ctx):
         """Stage 3 Part E: kick off the RF-migration task for one
         network.
 
-        Body: ``{target_rf_config: {...}, force_offline?: bool,
-        stop_if_missing?: bool}``. The task first asks which devices are
-        there. With ``stop_if_missing`` it changes nothing if one does not
-        answer: its result has ``stage: "missing"`` and their MACs in
-        ``missing``.
+        Body: ``{region?: str, channel_id: int}`` or ``{target_rf_config:
+        {...}}``, with ``force_offline?: bool, stop_if_missing?: bool``.
+        The task first asks which devices are there. With
+        ``stop_if_missing`` it changes nothing if one does not answer: its
+        result has ``stage: "missing"`` and their MACs in ``missing``.
+        The network takes the new settings, and with a channel its region,
+        when the gateway has taken them. HTTP 400 if they are too close to
+        those of another network.
         Returns ``{ok, task}`` immediately; live progress streams on
         the existing SSE ``task`` channel. The migration engine
         re-evaluates the bind service when done so the WebUI's
@@ -1058,12 +1077,24 @@ def register_api_routes(bp, ctx):
         if migration is None:
             return jsonify({"ok": False, "error": "migration service unavailable"}), 503
         body = request.get_json(silent=True) or {}
-        target = body.get("target_rf_config")
+        net = ctx.rl_instance.network_repository.get_by_id(network_id)
+        if net is None:
+            return jsonify({"ok": False, "error": f"unknown network_id {network_id!r}"}), 404
+        target, region = body.get("target_rf_config"), None
+        if target is None and body.get("channel_id") is not None:
+            region = str(body.get("region") or getattr(net, "region", None) or "EU868")
+            target, error = _channel_settings(region, body["channel_id"])
+            if error:
+                return jsonify({"ok": False, "error": error}), 400
         if not isinstance(target, dict):
             return jsonify({
                 "ok": False,
-                "error": "target_rf_config required (object with the P_RfConfig fields)",
+                "error": "channel_id or target_rf_config required (object with the P_RfConfig fields)",
             }), 400
+        if not _rf_equal(target, net.rf_config):
+            refused = _too_close_to_another_network(net, target)
+            if refused:
+                return refused
         force_offline = bool(body.get("force_offline", False))
         if ctx.tasks.is_running():
             return ctx.tasks.busy_response()
@@ -1076,14 +1107,17 @@ def register_api_routes(bp, ctx):
             ctx.tasks.step(dict(payload))
 
         def _runner():
-            return migration.migrate_network_to(
+            result = migration.migrate_network_to(
                 network_id=network_id,
                 target_rf_config=target,
+                region=region,
                 force_offline=force_offline,
                 stop_if_missing=bool(body.get("stop_if_missing", False)),
                 progress_cb=_progress,
                 on_wait=ctx.tasks.wait_reporter(),
             )
+            _sse_refresh(ctx, {state_scope.FULL})  # the network has another channel now
+            return result
 
         task = ctx.tasks.start(
             "rf_migration", _runner,

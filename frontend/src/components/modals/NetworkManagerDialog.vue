@@ -211,15 +211,16 @@ function rfConfigEqual(
 
 /** Devices that did not answer before a channel change. The gateway and the
  *  others still have the old settings, and the operator decides. */
-const unanswered = ref<{ networkId: string; rfConfig: Record<string, unknown>; macs: string[] } | null>(null)
+const unanswered = ref<{ networkId: string; target: Record<string, unknown>; macs: string[] } | null>(null)
 watch(() => [props.open, selectedId.value], () => { unanswered.value = null })
 
-async function migrate(networkId: string, rfConfig: Record<string, unknown>, stopIfMissing: boolean) {
+/** ``target``: a channel (``region``, ``channel_id``) or ``target_rf_config``. */
+async function migrate(networkId: string, target: Record<string, unknown>, stopIfMissing: boolean) {
   unanswered.value = null
   const before = gateway.task.id
   const res = (await apiPost(
     `/api/networks/${encodeURIComponent(networkId)}/migrate`,
-    { target_rf_config: rfConfig, stop_if_missing: stopIfMissing },
+    { ...target, stop_if_missing: stopIfMissing },
   )) as { ok?: boolean; busy?: boolean; error?: string; task?: TaskSnapshot }
   if (res?.busy) {
     toast.error('Host is busy with another task — try again in a moment.')
@@ -231,7 +232,7 @@ async function migrate(networkId: string, rfConfig: Record<string, unknown>, sto
   }
   const result = (await taskEnd(res.task, before))?.result as { stage?: string; missing?: string[] } | null | undefined
   if (result?.stage === 'missing' && selectedId.value === networkId) {
-    unanswered.value = { networkId, rfConfig, macs: result.missing ?? [] }
+    unanswered.value = { networkId, target, macs: result.missing ?? [] }
   }
 }
 
@@ -260,57 +261,56 @@ async function onSave() {
     return
   }
 
+  const net = selectedNetwork.value
+  const change = networkUpdateBody(net, {
+    name: targetName,
+    region: draftRegion.value,
+    channelId: draftChannelId.value,
+  })
+  const wanted = (change.channel_id != null ? draftRfConfig.value : net.rf_config) as
+    | Record<string, unknown> | null
   submitting.value = true
   try {
-    // Channel choice rewrites the persisted rf_config server-side
-    // via the channel-table lookup. ``null`` keeps the current
-    // rf_config (no channel-driven override).
-    const body = networkUpdateBody(selectedNetwork.value, {
-      name: targetName,
-      region: draftRegion.value,
-      channelId: draftChannelId.value,
-    })
-    const res = (await apiPut(
-      `/api/networks/${encodeURIComponent(targetId)}`,
-      body,
-    )) as { ok?: boolean; error?: string }
-    if (!res?.ok) {
-      toast.error(`Save failed: ${res?.error || 'unknown'}`)
-      return
+    // With its gateway attached, a network gets another channel only together
+    // with it: the host changes the stored one when the gateway has moved.
+    // Until then the page and the devices would contradict each other.
+    await gateways.load().catch(() => undefined)
+    const attached = net.gateway_mac ? gateways.get(net.gateway_mac) : undefined
+    const actual = attached?.rf_config_actual as Record<string, unknown> | null | undefined
+    const moves = attached != null && change.channel_id != null && !rfConfigEqual(wanted, actual)
+    if (!moves || targetName !== net.name) {
+      const res = (await apiPut(
+        `/api/networks/${encodeURIComponent(targetId)}`,
+        moves ? { name: targetName } : change,
+      )) as { ok?: boolean; error?: string }
+      if (!res?.ok) {
+        toast.error(`Save failed: ${res?.error || 'unknown'}`)
+        return
+      }
+      toast.show(`Saved "${targetName}".`)
+      await networks.load().catch(() => undefined)
     }
-    toast.show(`Saved "${targetName}".`)
-    await networks.load().catch(() => undefined)
 
-    // Bug 3c-2 fix: when the network's RF config now disagrees with
-    // the actually-running gateway, offer to push immediately via
-    // the rf_migration task. Without this prompt the operator had
-    // to discover the new conflict via the bind wizard on the next
-    // re-evaluate — which is exactly the "settings saved but gateway
-    // still on old values" bench-test symptom.
-    await Promise.all([
-      gateways.load().catch(() => undefined),
-    ])
-    const freshNet = networks.byId[targetId]
-    const mac = freshNet?.gateway_mac
-    if (!freshNet || !mac) return
-    const rec = gateways.get(mac)
-    if (!rec) return
-    const intended = freshNet.rf_config as Record<string, unknown> | null | undefined
-    const actual = rec.rf_config_actual as Record<string, unknown> | null | undefined
-    if (!intended || !actual) return
-    if (rfConfigEqual(intended, actual)) return
+    // The gateway may also differ from what is stored already.
+    if (!moves && (!actual || !wanted || rfConfigEqual(wanted, actual))) return
     const proceed = await confirm.confirm(
-      `Network "${targetName}" now uses RF settings that differ from `
-      + `what gateway ${mac} is currently broadcasting. Push the new `
-      + `settings to the gateway and every bound device (migration)?`,
+      moves
+        ? 'The gateway and every device of the network change to the new channel. '
+          + 'A device that is switched off does not hear of it.'
+        : `Network "${targetName}" has other RF settings than its gateway `
+          + `${net.gateway_mac}. Push them to the gateway and every bound device?`,
       {
-        title: 'Push RF settings to gateway?',
+        title: moves ? `Move "${targetName}" to another channel?` : 'Push RF settings to gateway?',
         okLabel: 'Migrate',
         variant: 'destructive',
       },
     )
     if (!proceed) return
-    void migrate(targetId, intended, true)
+    void migrate(
+      targetId,
+      moves ? { region: draftRegion.value, channel_id: draftChannelId.value } : { target_rf_config: wanted },
+      true,
+    )
   } finally {
     submitting.value = false
   }
@@ -1058,8 +1058,8 @@ function close() {
         v-if="unanswered"
         :macs="unanswered.macs"
         @cancel="unanswered = null"
-        @again="migrate(unanswered.networkId, unanswered.rfConfig, true)"
-        @others="migrate(unanswered.networkId, unanswered.rfConfig, false)"
+        @again="migrate(unanswered.networkId, unanswered.target, true)"
+        @others="migrate(unanswered.networkId, unanswered.target, false)"
       />
 
       <DialogFooter>

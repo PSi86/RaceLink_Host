@@ -132,7 +132,7 @@ class _FakeRfMigrationService:
         self.stage = "done"
 
     def migrate_network_to(self, *, network_id, target_rf_config, progress_cb=None,
-                           on_wait=None, force_offline=False, stop_if_missing=False):
+                           on_wait=None, region=None, force_offline=False, stop_if_missing=False):
         self.calls.append({
             "network_id": network_id,
             "target_rf_config": dict(target_rf_config),

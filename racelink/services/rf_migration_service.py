@@ -71,7 +71,7 @@ from ..domain.network_boundary import (
     NetworkBoundaryViolation,
     validate_network_kind_match,
 )
-from ..domain.rf_channels import refresh_channel_id
+from ..domain.rf_channels import identify_channel, refresh_channel_id
 from . import rf_timing
 from .wait_report import wait_for_restart
 
@@ -274,6 +274,7 @@ class RfMigrationService:
         network_id: str,
         target_rf_config: dict,
         *,
+        region: str | None = None,
         force_offline: bool = False,
         stop_if_missing: bool = False,
         progress_cb=None,
@@ -283,6 +284,9 @@ class RfMigrationService:
         ``target_rf_config``. Returns a result dict; the host's
         TaskManager wrapper surfaces it through the SSE ``task``
         channel.
+
+        ``region``: that of the channel, if the settings are those of a
+        channel. The network then gets its number, too.
 
         ``force_offline`` (default ``False``): skip devices that do not
         answer and did not count as online before. With ``True`` they're
@@ -485,12 +489,19 @@ class RfMigrationService:
                 f"gateway persist-switch failed: "
                 f"{gw_switch.get('reason_name') or gw_switch.get('error')}"
             )
+            # They have confirmed the new settings and are waiting there. So
+            # the next attempt knows that only the gateway is left.
+            moved = {e["mac"] for e in result["per_device"] if e["status"] == "pushed"}
+            for dev in push_set:
+                if str(dev.addr).upper() in moved:
+                    dev.last_known_rf_config = dict(target)
+            self._persist_quietly(f"{len(moved)} device(s) of {network_id} have moved without the gateway")
             return result
 
         # The network now expects the new settings. Persist before the
         # reboot wait so a host crash mid-migration still produces a
         # consistent next-boot view.
-        self.note_new_settings(network, target)
+        self.note_new_settings(network, target, region)
 
         # ---- Wait for the gateway to come back ------------------------
         # The reboot drops the USB link; the controller's reconnect
@@ -1084,10 +1095,15 @@ class RfMigrationService:
             return contextlib.nullcontext()
         return lock
 
-    def note_new_settings(self, network, rf_config: dict) -> None:
-        """The gateway of ``network`` has these settings now, so the network does."""
+    def note_new_settings(self, network, rf_config: dict, region: str | None = None) -> None:
+        """The gateway of ``network`` has these settings now, so the network does.
+        ``region``: they were chosen as a channel of that region."""
         network.rf_config = dict(rf_config)
-        refresh_channel_id(network)
+        if region:
+            network.region = region
+            network.channel_id = identify_channel(region, rf_config)
+        else:
+            refresh_channel_id(network)
         self._persist_quietly(f"new settings of {network.id}")
 
     def _persist_quietly(self, why: str) -> None:
