@@ -1,13 +1,13 @@
 {
-  "_vuedraggable.umd-BWDQPq6J.js": {
-    "file": "assets/vuedraggable.umd-BWDQPq6J.js",
+  "_vuedraggable.umd-CQkZw8nE.js": {
+    "file": "assets/vuedraggable.umd-CQkZw8nE.js",
     "name": "vuedraggable.umd",
     "imports": [
       "index.html"
     ]
   },
   "index.html": {
-    "file": "assets/index-BUyfwzyu.js",
+    "file": "assets/index-CmeGBU_h.js",
     "name": "index",
     "src": "index.html",
     "isEntry": true,
@@ -16,27 +16,27 @@
       "src/pages/ScenesPage.vue"
     ],
     "css": [
-      "assets/index-Jyk-k-4H.css"
+      "assets/index-D_89x8Jz.css"
     ]
   },
   "src/components/modals/ManageGroupsDialog.vue": {
-    "file": "assets/ManageGroupsDialog-D6Wv41hX.js",
+    "file": "assets/ManageGroupsDialog-KLk_yxmB.js",
     "name": "ManageGroupsDialog",
     "src": "src/components/modals/ManageGroupsDialog.vue",
     "isDynamicEntry": true,
     "imports": [
       "index.html",
-      "_vuedraggable.umd-BWDQPq6J.js"
+      "_vuedraggable.umd-CQkZw8nE.js"
     ]
   },
   "src/pages/ScenesPage.vue": {
-    "file": "assets/ScenesPage-ckbG4m8g.js",
+    "file": "assets/ScenesPage-DyG5nTyN.js",
     "name": "ScenesPage",
     "src": "src/pages/ScenesPage.vue",
     "isDynamicEntry": true,
     "imports": [
       "index.html",
-      "_vuedraggable.umd-BWDQPq6J.js"
+      "_vuedraggable.umd-CQkZw8nE.js"
     ]
   }
 }
