@@ -427,7 +427,7 @@ export interface FoundDevice {
   /** Its group in the host, before and after the search. */
   group_before: number | null
   group: number
-  outcome: 'unchanged' | 'joined' | 'set' | 'not_confirmed' | 'no_such_group'
+  outcome: 'unchanged' | 'joined' | 'set' | 'not_confirmed' | 'not_sent' | 'no_such_group'
 }
 
 /** ``result`` of the ``discover`` task. */

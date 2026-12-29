@@ -46,8 +46,12 @@ class WhoAnswersTests(SearchTests):
             self.host._transports.remove(radio)
 
     def test_a_group_or_none(self):
+        # Kept, because the host knows a gateway by its id(), which a new
+        # object may have again after this one is gone.
+        radios = []
         for asked, sent in ((None, 0), (0, 0), (7, 7), ("x", 0), (256, 0), (-1, 0)):
             radio = self.attach({NODE_1: 0, NODE_2: 7})
+            radios.append(radio)
             body = {} if asked is None else {"discoveryGroup": asked}
             result = self.search(**body)
             self.assertEqual(set(radio.questions()), {("devices", sent)}, asked)
@@ -127,7 +131,9 @@ class NothingIsMovedTests(SearchTests):
         radio = self.attach({NODE_1: 0})
         self.search()
         radio.nodes[NODE_1] = 0
-        self.assertEqual(self.nodes(), {NODE_1: (0, 5, "not_confirmed")})
+        told = len(radio.set_groups())
+        self.assertEqual(self.nodes(), {NODE_1: (0, 5, "not_sent")})
+        self.assertEqual(len(radio.set_groups()), told)
         self.assertTrue(self.row(NODE_1)["group_pending"])
 
     def test_with_a_target_the_result_says_what_was_sent(self):

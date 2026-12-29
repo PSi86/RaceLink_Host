@@ -26,7 +26,8 @@ describe('outcomeText', () => {
   })
 
   it('does not claim what the device has not confirmed', () => {
-    expect(outcomeText(found({ outcome: 'not_confirmed', group: 12 }))).toContain('not confirmed')
+    expect(outcomeText(found({ outcome: 'not_confirmed', group: 12 }))).toContain('Has not confirmed group 12')
+    expect(outcomeText(found({ outcome: 'not_sent', group: 12 }))).toContain('was not sent yet')
   })
 })
 

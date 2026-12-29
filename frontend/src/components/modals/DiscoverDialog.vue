@@ -137,7 +137,7 @@ function groupHere(d: FoundDevice): number {
 }
 
 function isPending(d: FoundDevice): boolean {
-  return known.value.get(d.addr)?.group_pending ?? d.outcome === 'not_confirmed'
+  return known.value.get(d.addr)?.group_pending ?? ['not_confirmed', 'not_sent'].includes(d.outcome)
 }
 
 function happened(d: FoundDevice): string {

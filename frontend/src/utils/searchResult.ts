@@ -21,7 +21,9 @@ function whatHappened(d: FoundDevice): string {
       if (d.reported === 0 && d.group_before === d.group) return 'Had no group, got its group back'
       return `Moved to group ${d.group}`
     case 'not_confirmed':
-      return `Group ${d.group} was sent but not confirmed. It is sent again when the device answers`
+      return `Has not confirmed group ${d.group}. It is sent again when the device answers`
+    case 'not_sent':
+      return `Group ${d.group} was not sent yet. It is sent when the device answers next`
     case 'no_such_group':
       return `Group ${d.reported} does not exist here, left as it is`
   }
@@ -64,6 +66,6 @@ export function assignText(state: AssignState, target: number): string {
     case 'moved':
       return `Not in group ${target}`
     case 'not_confirmed':
-      return `Group ${target} was sent but not confirmed. It is sent again when the device answers`
+      return `Has not confirmed group ${target}. It is sent again when the device answers`
   }
 }

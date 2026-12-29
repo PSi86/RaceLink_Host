@@ -22,6 +22,8 @@ SET = "set"
 #: As above, but there was no confirmation. The number is sent again when the
 #: device answers next.
 NOT_CONFIRMED = "not_confirmed"
+#: The device has another number than its group here, and nobody has told it yet.
+NOT_SENT = "not_sent"
 #: No group has the number the device has reported. Nothing was changed.
 NO_SUCH_GROUP = "no_such_group"
 
@@ -81,8 +83,8 @@ def _outcome(dev, reported: int, group_before, since: float) -> str:
     ):
         return SET
     if int(dev.groupId) != reported:
-        # Nobody has told the device. From here on it counts as not told, so
-        # that it gets the number with its next answer.
+        # From here on it counts as not told, so that it gets the number with
+        # its next answer.
         dev.group_pending = True
-        return NOT_CONFIRMED
+        return NOT_SENT
     return UNCHANGED if group_before == reported else JOINED
