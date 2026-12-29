@@ -24,7 +24,8 @@ Supported opcodes (response policy in parentheses — mirrors the proto rules):
   * OPC_PRESET    (0x04, NONE)     -> apply locally, no reply
   * OPC_CONFIG    (0x05, ACK)      -> store option/data, ACK
   * OPC_SYNC      (0x06, NONE)     -> apply locally, no reply
-  * OPC_STREAM    (0x07, ACK)      -> reassemble chunks, ACK on the stop packet
+  * OPC_STREAM    (0x07, ACK)      -> reassemble chunks, ACK on the stop packet;
+                                      sent to a group only start blocks confirm it
   * OPC_CONTROL   (0x08, NONE)     -> apply locally, no reply
   * OPC_OFFSET    (0x09, NONE)     -> apply locally, no reply
   * OPC_GET_CONFIG(0x0A, SPECIFIC) -> GET_CONFIG_REPLY (5 B P_Config)
@@ -76,6 +77,9 @@ BROADCAST_RECV3 = b"\xFF\xFF\xFF"
 
 # ACK status byte (0 == ACK_OK, mirrors the firmware's ack_status contract).
 ACK_OK = 0x00
+
+# Device types with a start block (``STARTBLOCK`` in racelink/domain/device_types.py).
+STARTBLOCK_TYPES = (50, 51)
 
 # IDENTIFY_REPLY firmware version + status defaults the mock reports.
 MOCK_FW_VERSION = 4
@@ -208,7 +212,8 @@ class MockNode:
                 if ctrl & 0x40:  # stop packet
                     self.last_stream_payload = bytes(self._stream_buf)
                     print(f"[{self.mac6.hex().upper()}] STREAM complete ({len(self.last_stream_payload)} B)")
-                    self._ack(OPC_STREAM, addr)
+                    if recv3 != BROADCAST_RECV3 or self.dev_type in STARTBLOCK_TYPES:
+                        self._ack(OPC_STREAM, addr)
         elif opc == OPC_CONTROL:
             # P_Control (variable): direct effect-parameter remote control.
             # RESP_NONE — recorded in recv_log; apply brightness if present.

@@ -400,6 +400,17 @@ class EthernetTransportE2ETests(unittest.TestCase):
         self.assertEqual(self.node.last_stream_payload[:20], payload)
         self.assertTrue(_wait_for(lambda: self._saw_ack(OPC_STREAM)))
 
+    def test_pilots_for_a_group_are_confirmed_by_start_blocks_only(self):
+        for dev_type, confirms in ((10, False), (50, True), (51, True)):
+            with self.subTest(dev_type):
+                self.node.dev_type, self.node.last_stream_payload = dev_type, None
+                self.events.clear()
+                self.t.send_stream(b"\xFF\xFF\xFF", bytes(range(20)))
+                self.assertTrue(_wait_for(lambda: self.node.last_stream_payload is not None))
+                self.t.send_get_status(self.mac6[-3:], group_id=1)  # its answer comes after the ACK
+                self.assertTrue(_wait_for(lambda: any(ev.get("reply") == "STATUS_REPLY" for ev in self.events)))
+                self.assertEqual(self._saw_ack(OPC_STREAM), confirms)
+
 
 class EthernetGatewayE2ETests(unittest.TestCase):
     """Gateway-level end-to-end: a real ``RaceLink_Host`` + ``GatewayService``
