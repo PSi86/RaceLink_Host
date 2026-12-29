@@ -24,6 +24,7 @@ import { useDevicesStore } from '@/stores/devices'
 import { useToast } from '@/composables/useToast'
 import { useConfirm } from '@/composables/useConfirm'
 import { useBeforeUnloadGuard } from '@/composables/useBeforeUnloadGuard'
+import { runMessage } from '@/utils/sceneRun'
 import type { SceneAction, SceneActionKind, SceneNetworkScope } from '@/api/types'
 
 const scenes = useScenesStore()
@@ -233,21 +234,9 @@ async function onRun() {
     toast.error(r.error || 'Run failed.')
     return
   }
-  const result = scenes.lastRunResult
-  if (result?.error) {
-    toast.error(`Run finished with errors: ${result.error}`)
-    return
-  }
-  const failed = (result?.actions ?? []).filter((a) => a.state === 'error')
-  if (failed.length > 0) {
-    const first = failed[0]!
-    toast.error(
-      `Run finished with ${failed.length} action error${failed.length === 1 ? '' : 's'}.`
-        + (first.error ? ` Step ${first.index + 1}: ${first.error}` : ''),
-    )
-    return
-  }
-  toast.show(`Run complete in ${Math.round(Number(result?.total_duration_ms ?? 0))} ms.`)
+  const { failed, text } = runMessage(scenes.lastRunResult)
+  if (failed) toast.error(text)
+  else toast.show(text, 5000)
 }
 
 // Set by onSave when the server returns a scope_violation so the UI

@@ -882,7 +882,8 @@ export const useScenesStore = defineStore('scenes', () => {
         network_scope: d.network_scope,
         group_names: groupNames(d.actions),
       })) as { ok?: boolean; result?: SceneRunResult; error?: string; detail?: unknown }
-      if (!res?.ok) {
+      // ``ok`` is false as soon as one step was not complete; the steps say what happened.
+      if (!res?.ok && !res?.result?.actions?.length) {
         await showPresentGroups(res?.detail)
         return { ok: false, error: res?.error || res?.result?.error || 'Run failed.' }
       }
