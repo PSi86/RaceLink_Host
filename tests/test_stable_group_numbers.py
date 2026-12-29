@@ -315,6 +315,27 @@ class SceneAndChangeTests(StableGroupNumbers):
             scene.join(3)
         self.ok("/api/groups/delete", id=5)
 
+    def test_a_draft_with_old_numbers_is_refused_once(self):
+        """Another browser has given the groups new numbers in the meantime."""
+        draft = {"label": "show", "actions": [_step(5)], "group_names": {"5": "Group 5", "0": "Unconfigured"}}
+        put = self.bp.routes[("/api/scenes/<key>", ("PUT",))]
+
+        def save():
+            self.api.request.get_json = lambda silent=True: draft
+            answer = put("show")
+            return answer[1] if isinstance(answer, tuple) else 200
+
+        self.assertEqual(save(), 200)
+        self.ok("/api/groups/resort", order=[n for n in range(12) if n != 3], delete=[3])
+        self.assertEqual(self.steps(), [[4]])
+        self.assertEqual(save(), 409)
+        self.assertEqual(self.steps(), [[4]])
+        self.refused("/api/scenes", 409, **draft)
+        draft["group_names"] = {"5": "Group 6"}
+        self.assertEqual(save(), 200)
+        self.ok("/api/groups/delete", id=5)
+        self.assertEqual(save(), 409)
+
     def test_no_change_while_a_task_runs(self):
         go_on = threading.Event()
         self.addCleanup(go_on.set)

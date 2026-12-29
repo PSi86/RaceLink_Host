@@ -1,9 +1,11 @@
 import { defineStore } from 'pinia'
 import { useStorage } from '@vueuse/core'
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 
 import { apiDelete, apiGet, apiPost, apiPut } from '@/api/client'
 import { useConfirm } from '@/composables/useConfirm'
+import { useGroupsStore } from '@/stores/groups'
+import { groupsOfAction } from '@/utils/groupLayout'
 import type {
   OffsetFormulaModeOption,
   Scene,
@@ -259,6 +261,12 @@ export const useScenesStore = defineStore('scenes', () => {
     },
   })
 
+  const groups = useGroupsStore()
+  /** Names of the groups when the draft was opened. A scene names its groups
+   *  by number only; the server compares these names with the present ones
+   *  and refuses the draft if a number stands for another group by now. */
+  const groupsSeen = ref<Map<number, string>>(new Map())
+
   const draft = ref<SceneDraft | null>(null)
   const baselineJson = ref<string>('')
 
@@ -405,6 +413,38 @@ export const useScenesStore = defineStore('scenes', () => {
 
   function snapshotBaseline() {
     baselineJson.value = draft.value ? JSON.stringify(draft.value) : ''
+    rememberGroups()
+  }
+
+  function rememberGroups() {
+    groupsSeen.value = new Map(groups.groups.map((g) => [g.id, g.name]))
+  }
+
+  // Without unsaved edits the draft is reloaded with the scene, so what the
+  // operator sees is up to date.
+  watch(() => groups.groups, () => {
+    if (!isDirty.value) rememberGroups()
+  })
+
+  /** ``{"<group id>": "<name>"}`` for the groups the draft names. */
+  function groupNames(actions: SceneAction[]): Record<string, string> {
+    const now = new Map(groups.groups.map((g) => [g.id, g.name]))
+    const out: Record<string, string> = {}
+    for (const action of actions) {
+      for (const id of groupsOfAction(action)) {
+        const name = groupsSeen.value.get(id) ?? now.get(id)
+        if (name !== undefined) out[String(id)] = name
+      }
+    }
+    return out
+  }
+
+  /** The draft was refused because groups have changed. The editor shows the
+   *  present ones from here on, so the next attempt counts. */
+  async function showPresentGroups(detail: unknown): Promise<void> {
+    if ((detail as { code?: string } | undefined)?.code !== 'groups_changed') return
+    await groups.load()
+    rememberGroups()
   }
 
   async function loadSchema(): Promise<void> {
@@ -639,6 +679,7 @@ export const useScenesStore = defineStore('scenes', () => {
       // keeps the wire shape uniform across update + create.
       network_scope: draft.value.network_scope,
       actions: draft.value.actions.map(emitAction),
+      group_names: groupNames(draft.value.actions),
     }
     const isUpdate = Boolean(draft.value.key)
     const res = (isUpdate
@@ -648,6 +689,7 @@ export const useScenesStore = defineStore('scenes', () => {
         detail?: { code?: string; offending_action_index?: number; [k: string]: unknown }
       }
     if (!res?.ok || !res.scene) {
+      await showPresentGroups(res?.detail)
       const out: { ok: false; error: string; violation?: { code: string; offendingActionIndex?: number; detail?: unknown } } = {
         ok: false,
         error: typeof res?.error === 'string' ? res.error : 'Save failed.',
@@ -838,9 +880,11 @@ export const useScenesStore = defineStore('scenes', () => {
         // persisted scope (or auto-mode), silently widening to every
         // network on broadcast actions.
         network_scope: d.network_scope,
-      })) as { ok?: boolean; result?: SceneRunResult; error?: string }
+        group_names: groupNames(d.actions),
+      })) as { ok?: boolean; result?: SceneRunResult; error?: string; detail?: unknown }
       if (!res?.ok) {
-        return { ok: false, error: typeof res?.error === 'string' ? res.error : 'Run failed.' }
+        await showPresentGroups(res?.detail)
+        return { ok: false, error: res?.error || res?.result?.error || 'Run failed.' }
       }
       lastRunResult.value = (res.result ?? null) as SceneRunResult | null
       return { ok: true }

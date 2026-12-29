@@ -3328,6 +3328,39 @@ def register_api_routes(bp, ctx):
                 out[gid] = str(getattr(group, "name", "") or f"group {gid}")
         return out
 
+    def _groups_mean_the_same(body):
+        """Refuse a scene whose groups have become others in the meantime.
+
+        A scene names its groups by number. The editor sends along what it has
+        shown for these numbers, ``group_names: {"<group_id>": "<name>"}``. If
+        the groups have been given new numbers since, the scene would address
+        others than the operator has seen. Without the field nothing is checked.
+        """
+        seen = body.get("group_names")
+        if not isinstance(seen, dict):
+            return None
+        with ctx.rl_lock:
+            groups = list(ctx.groups())
+        changed = []
+        for key, name in sorted(seen.items(), key=lambda item: str(item[0]).zfill(3)):
+            try:
+                gid = int(key)
+            except (TypeError, ValueError):
+                continue
+            if gid == 0:
+                continue
+            now = str(getattr(groups[gid], "name", "")) if group_exists(groups, gid) else None
+            if now != str(name):
+                changed.append(f'{gid} was "{name}"' + (f' and is "{now}" now' if now else " and is gone"))
+        if not changed:
+            return None
+        return jsonify({
+            "ok": False,
+            "error": "The groups have changed: " + ", ".join(changed)
+                     + ". Check the targets of this scene and try again.",
+            "detail": {"code": "groups_changed"},
+        }), 409
+
     def _check_fades(actions, network_scope) -> None:
         """Raise ``ValueError`` for a fade that spares every group there is.
 
@@ -3492,6 +3525,9 @@ def register_api_routes(bp, ctx):
         label = body.get("label")
         if not isinstance(label, str) or not label.strip():
             return jsonify({"ok": False, "error": "label is required"}), 400
+        changed = _groups_mean_the_same(body)
+        if changed is not None:
+            return changed
         try:
             _check_fades(body.get("actions"), body.get("network_scope"))
             scene = scenes_service.create(
@@ -3533,6 +3569,9 @@ def register_api_routes(bp, ctx):
         # which we can re-fetch via get().
         prev_scene = scenes_service.get(key)
         stored = prev_scene or {}
+        changed = _groups_mean_the_same(body)
+        if changed is not None:
+            return changed
         try:
             _check_fades(
                 body["actions"] if body.get("actions") is not None else stored.get("actions"),
@@ -3807,6 +3846,9 @@ def register_api_routes(bp, ctx):
 
         body = request.get_json(silent=True) or {}
         draft_actions = body.get("actions")
+        changed = _groups_mean_the_same(body)
+        if changed is not None:
+            return changed
 
         def _emit_progress(payload):
             ctx.sse.broadcast("scene_progress", payload)
