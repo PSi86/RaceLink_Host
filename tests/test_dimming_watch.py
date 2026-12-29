@@ -183,6 +183,12 @@ class BesideATaskTests(radio_tests.HostWithRadio):
         self.assertTrue(wait_for(lambda: self.open_when_it_began))
         self.assertEqual((self.radio.asked, self.open_when_it_began), (1, [0]))
 
+    def test_a_further_question_gives_way(self):
+        """On the bench the second one followed a fade by 0.2 s, and the start
+        block answering it missed the next fade."""
+        self.assertFalse(self.status.refresh_network(self.radio, go_on=lambda: False))
+        self.assertEqual(self.radio.asked, 1)
+
     def test_no_question_beside_a_running_task(self):
         go_on = threading.Event()
         self.tasks.start("discover", lambda: go_on.wait(5))
@@ -214,8 +220,9 @@ class WhenItAsksTests(unittest.TestCase):
         self.page = True
         self.watch.attach_page(lambda: self.page, lambda *_a: None)
 
-    def refresh(self, _transport):
+    def refresh(self, _transport, go_on):
         self.asked.append(self.now)
+        self.go_on = go_on
         return not self.busy["task"]
 
     def sent(self, opcode):
@@ -241,6 +248,13 @@ class WhenItAsksTests(unittest.TestCase):
         self.now += 1.5
         self.sent(LP.OPC_CONTROL)
         self.assertEqual([self.at(3.4), self.at(3.6)], [False, True])
+
+    def test_a_message_between_two_questions(self):
+        self.fade()
+        self.assertTrue(self.at(5))
+        self.assertTrue(self.go_on())
+        self.sent(LP.OPC_FADE)
+        self.assertFalse(self.go_on())
 
     def test_not_during_a_race(self):
         for opcode in (LP.OPC_SEAT_COLORS, LP.OPC_TRACK_FX, LP.OPC_STREAM):

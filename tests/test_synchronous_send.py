@@ -384,15 +384,21 @@ class AfterAQuestionToAllTests(unittest.TestCase):
         for question in (LP.OPC_STATUS, LP.OPC_DEVICES):
             with self.subTest(int(question)):
                 transport = _new_transport()
-                transport.ser = _DeafNodes(transport, (0.05, 0.25, 0.45))
+                transport.ser = _DeafNodes(transport, (0.05, 0.25, 0.7))
                 transport._send_m2n(int(question), self.ALL, b"\xFF\x00")
                 self.assertTrue(transport.send_fade(only=True, groups=(1,), fade_id=1, level=255, duration_ms=0).ok)
                 self.assertEqual(transport.ser.missed[int(LP.OPC_FADE)], set())
 
+    def test_a_late_first_answer(self):
+        """The only start block of a network found the channel busy twice."""
+        transport, _asked = self._ask(0.68)
+        transport.send_fade(only=True, groups=(1,), fade_id=1, level=255, duration_ms=0)
+        self.assertEqual(transport.ser.missed[int(LP.OPC_FADE)], set())
+
     def test_not_longer_than_needed(self):
         transport, asked = self._ask()  # nobody is there
         transport.send_fade(only=True, groups=(1,), fade_id=1, level=255, duration_ms=0)
-        self.assertLess(time.monotonic() - asked, 0.6)
+        self.assertLess(time.monotonic() - asked, 1.0)
         ready = time.monotonic()
         transport.send_fade(only=True, groups=(1,), fade_id=2, level=255, duration_ms=0)
         self.assertLess(time.monotonic() - ready, 0.1)
@@ -400,7 +406,7 @@ class AfterAQuestionToAllTests(unittest.TestCase):
     def test_not_for_ever(self):
         transport, asked = self._ask(*(0.1 * n for n in range(1, 40)))
         transport.send_fade(only=True, groups=(1,), fade_id=1, level=255, duration_ms=0)
-        self.assertLess(time.monotonic() - asked, 2.0)
+        self.assertLess(time.monotonic() - asked, 2.2)
 
     def test_a_question_to_one_node_holds_up_nothing(self):
         """During a race colours go to all while one start block answers."""

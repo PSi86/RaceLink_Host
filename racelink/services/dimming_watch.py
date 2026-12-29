@@ -154,9 +154,10 @@ class DimmingWatch:
             transport = next((t for t in self.controller.transports if self._ident(t.ident_mac) == ident), None)
             if transport is None:
                 continue
-            if not self.status_service.refresh_network(transport):
+            go_on = lambda ident=ident: self._free(ident, self._clock())  # noqa: E731
+            if not self.status_service.refresh_network(transport, go_on=go_on):
                 with self._lock:
-                    self._due[ident] = max(self._due.get(ident, 0), now)  # after the task
+                    self._due[ident] = max(self._due.get(ident, 0), now)  # when it is free again
             self._broadcast("refresh", {"what": ["devices"]})
 
     def _free(self, ident: str, now: float) -> bool:

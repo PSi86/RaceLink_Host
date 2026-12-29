@@ -82,11 +82,12 @@ GATEWAY_BUSY_WAIT_S = 2.0
 
 # A node that has an answer to send hears nothing until it is out. After a
 # question to all nodes the next message therefore waits for the answers: a
-# node answers up to 300 ms later, and tries again up to 200 ms later when it
-# hears another one. The time on air of both comes on top; it is taken from the
-# question itself, so that it also fits slower radio settings.
+# node answers up to 300 ms later, and tries again up to 200 ms later when the
+# channel is busy, which may happen twice. The time on air of both comes on top;
+# it is taken from the question itself, so that it also fits slower radio
+# settings.
 ANSWER_DELAY_S = 0.3
-ANSWER_RETRY_S = 0.2
+ANSWER_RETRIES_S = 2 * 0.2
 #: With many nodes the answers can take longer. Then the message goes out anyway.
 ANSWERS_MAX_S = 1.5
 
@@ -738,7 +739,7 @@ class GatewaySerialTransport:
                 if outcome_slot[0] and recv3 == _TO_ALL and type_full & 0x7F in _QUESTIONS:
                     now = time.monotonic()
                     self._answer_air_s = 2 * (now - written)
-                    self._answers_until = now + ANSWER_DELAY_S + self._answer_air_s
+                    self._answers_until = now + ANSWER_DELAY_S + ANSWER_RETRIES_S + self._answer_air_s
                     self._answers_limit = now + ANSWERS_MAX_S + self._answer_air_s
 
         # Fan listener events out outside the critical section. A slow
@@ -1278,7 +1279,7 @@ class GatewaySerialTransport:
 
         if type_byte & 0x7F in _QUESTIONS:
             self._answers_until = max(
-                self._answers_until, time.monotonic() + ANSWER_RETRY_S + self._answer_air_s)
+                self._answers_until, time.monotonic() + ANSWER_RETRIES_S + self._answer_air_s)
 
         rssi_raw = u16le(data[-3:-1])
         rssi = rssi_raw - 0x10000 if (rssi_raw & 0x8000) else rssi_raw

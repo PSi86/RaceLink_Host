@@ -152,7 +152,7 @@ class StatusService:
             "retried_responders": aggregated_retried_responders,
         }
 
-    def refresh_network(self, transport) -> bool:
+    def refresh_network(self, transport, go_on=None) -> bool:
         """Find out in the background which nodes of one network are switched on.
 
         For a moment when the host cannot know: after its start, and after a
@@ -163,9 +163,10 @@ class StatusService:
         Gives way to a task of the operator and returns ``False`` then: the
         task waits for the question that is out, see :meth:`wait_for_refresh`,
         and no further one follows. The answers to both would drown each other.
+        ``go_on()``: asked before every further question, for the same purpose.
         """
         heard: set[str] = set()
-        for _ in range(rf_timing.SEARCH_MAX_ROUNDS):
+        for number in range(rf_timing.SEARCH_MAX_ROUNDS):
             expected = len(self._devices_on_transport(transport))
             if len(heard) >= expected:
                 break
@@ -174,7 +175,7 @@ class StatusService:
             try:
                 # Looked at only now: the task either sees this question, or
                 # is seen here.
-                if self.controller.is_task_running():
+                if self.controller.is_task_running() or (number and go_on and not go_on()):
                     return False
                 answered = self._get_status_broadcast_on_transport(transport, 255)["responders"]
             finally:
