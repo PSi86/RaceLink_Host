@@ -133,7 +133,7 @@ const actionsList = computed<SceneAction[]>({
 // enough to feel responsive, long enough to coalesce drag bursts.
 //
 // Watched keys (concatenated into one source string):
-//   1. Action content (order-invariant) — primary trigger; packet
+//   1. Actions, content and order — primary trigger; packet
 //      counts and per-action bytes change only when an action's
 //      kind / params / target are edited.
 //   2. ``network_scope`` — changing Auto↔Explicit or editing the
@@ -147,16 +147,14 @@ const actionsList = computed<SceneAction[]>({
 //      actions. Cheap to watch (one int) and catches NetworkManager
 //      mutations made while the editor is open.
 watchDebounced(
-  // Sorting the per-action JSON before joining makes pure
-  // reorders a no-op for this watcher (no estimate refetch, no
-  // transient stale-positional flash on the per-row badge — the
-  // store's ``costByAction`` Map keeps every action ref's figures
-  // attached even when the array is rearranged in place).
+  // The order counts: whether a colour cuts a fade short depends on
+  // it. The figures of a row do not flash meanwhile, the store's
+  // ``costByAction`` Map keeps them attached to the action.
   () => {
     const d = draft.value
     if (!d) return ''
     return [
-      d.actions.map((a) => JSON.stringify(a)).sort().join('|'),
+      d.actions.map((a) => JSON.stringify(a)).join('|'),
       JSON.stringify(d.network_scope),
       String(networks.networks.length),
     ].join('::')
@@ -240,9 +238,13 @@ async function onRun() {
     toast.error(`Run finished with errors: ${result.error}`)
     return
   }
-  const errs = (result?.actions ?? []).filter((a) => a.state === 'error').length
-  if (errs > 0) {
-    toast.error(`Run finished with ${errs} action error${errs === 1 ? '' : 's'}.`)
+  const failed = (result?.actions ?? []).filter((a) => a.state === 'error')
+  if (failed.length > 0) {
+    const first = failed[0]!
+    toast.error(
+      `Run finished with ${failed.length} action error${failed.length === 1 ? '' : 's'}.`
+        + (first.error ? ` Step ${first.index + 1}: ${first.error}` : ''),
+    )
     return
   }
   toast.show(`Run complete in ${Math.round(Number(result?.total_duration_ms ?? 0))} ms.`)
@@ -386,6 +388,8 @@ function onAddAction() {
               :action="element"
               :status="statusForAction(element)"
               :cost="costForAction(element)"
+              :notes="scenes.getActionNotes(element)"
+              :error="scenes.getActionError(element)"
               :actual-ms="actualMsForAction(element)"
               :scope-network-ids="scopeIds"
               :scope-warning="

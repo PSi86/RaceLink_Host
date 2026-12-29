@@ -53,6 +53,7 @@ OPC_OFFSET = 9
 OPC_INDICATE = 12
 OPC_SEAT_COLORS = 15
 OPC_TRACK_FX = 16
+OPC_FADE = 17
 
 
 class _FakeHostApi:
@@ -386,8 +387,9 @@ class EthernetTransportE2ETests(unittest.TestCase):
         self.t.send_seat_colors(table=1, first=0, colors=[0x112233])
         self.t.send_track_fx(seat=0, table=1, tag=1, from_group=1, to_group=1,
                              style=0, level=102, duration_ms=1600)
+        self.t.send_fade(only=False, groups=[2], fade_id=1, level=0, duration_ms=2000)
         for opc in (OPC_CONTROL, OPC_SYNC, OPC_OFFSET, OPC_INDICATE,
-                    OPC_SEAT_COLORS, OPC_TRACK_FX):
+                    OPC_SEAT_COLORS, OPC_TRACK_FX, OPC_FADE):
             self.assertTrue(_wait_for(lambda o=opc: self._node_saw(o)),
                             f"node never saw opc=0x{opc:02X}")
 

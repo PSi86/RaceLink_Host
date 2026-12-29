@@ -52,6 +52,7 @@ from ..protocol.packets import (
     build_indicate_body,
     build_seat_colors_body,
     build_track_fx_body,
+    build_fade_body,
     build_control_body,
     build_config_body,
     build_get_config_body,
@@ -418,6 +419,12 @@ class EthernetTransport:
                                    to_group=to_group, style=style, level=level,
                                    duration_ms=duration_ms)
         return self._send_m2n(LP.make_type(LP.DIR_M2N, LP.OPC_TRACK_FX), b"\xFF\xFF\xFF", body)
+
+    def send_fade(self, *, only: bool, groups, fade_id: int, level: int, duration_ms: int) -> SendOutcome:
+        """Broadcast a global fade for some or for all except some groups (OPC_FADE)."""
+        body = build_fade_body(only=only, groups=groups, fade_id=fade_id, level=level,
+                               duration_ms=duration_ms)
+        return self._send_m2n(LP.make_type(LP.DIR_M2N, LP.OPC_FADE), b"\xFF\xFF\xFF", body)
 
     def send_stream(self, recv3: bytes, payload: bytes) -> SendOutcome:
         """Send a logical stream payload as OPC_STREAM datagrams.

@@ -154,6 +154,8 @@ export interface Device {
   presetId: number
   effectId: number
   brightness: number
+  /** The node's last status said that a global fade dims it. */
+  dimmed?: boolean
   voltage_mV: number
   node_rssi: number
   node_snr: number
@@ -399,6 +401,8 @@ export interface SpecialUiMeta {
   step?: number
   options?: SpecialUiMetaOption[]
   label?: string
+  /** Value of a freshly added action; without it the middle of the range. */
+  default?: number
 }
 
 export interface SpecialFunctionMeta {
@@ -651,15 +655,18 @@ export type SceneActionKind =
   | 'sync'
   | 'delay'
   | 'offset_group'
+  | 'fade'
 
-export type SceneTargetKind = 'broadcast' | 'groups' | 'device'
+export type SceneTargetKind = 'broadcast' | 'groups' | 'device' | 'except'
 
 /** Unified action target. ``groups.value`` is a list because the runner
  *  fans out one packet per group when ``len > 1``. ``device.value`` is
- *  a 12-character uppercase MAC. */
+ *  a 12-character uppercase MAC. ``except`` (all groups but these) only
+ *  exists for ``fade`` actions. */
 export type SceneTarget =
   | { kind: 'broadcast' }
   | { kind: 'groups'; value: number[] }
+  | { kind: 'except'; value: number[] }
   | { kind: 'device'; value: string }
 
 /** User-intent flags, optionally overridden per action. ``null``
@@ -669,6 +676,9 @@ export interface SceneFlagsOverride {
   force_tt0?: boolean | null
   force_reapply?: boolean | null
   offset_mode?: boolean | null
+  /** Plain yes or no: the colour of this step keeps the dimming of a
+   *  global fade. Absent means no. */
+  keep_dimming?: boolean | null
   [key: string]: boolean | null | undefined
 }
 
@@ -769,6 +779,9 @@ export interface SceneActionKindMeta {
   vars: string[]
   /** Per-var widget hints — same shape as Specials' ``ui`` field. */
   ui?: Record<string, SpecialUiMeta>
+  /** Target kinds of this action, if they differ from the schema's
+   *  ``target_kinds``. */
+  target_kinds?: SceneTargetKindOption[]
 }
 
 export interface SceneOffsetGroupConfig {
@@ -839,6 +852,8 @@ export interface SceneProgressEvent {
   kind?: SceneActionKind
   state: 'started' | 'ok' | 'error' | 'degraded' | 'skipped' | string
   message?: string
+  /** What went wrong, for ``error`` and ``degraded``. */
+  error?: string
   duration_ms?: number
 }
 
@@ -864,8 +879,17 @@ export interface SceneCostPerAction extends SceneCostFigures {
   detail?: Record<string, unknown>
 }
 
+/** Something the operator should know about a step of the draft. */
+export interface SceneNote {
+  /** Position of the action in the list the estimate was asked for. */
+  index: number
+  level: 'warning' | 'info'
+  text: string
+}
+
 export interface SceneCostResponse {
   ok: boolean
+  notes?: SceneNote[]
   total: SceneCostFigures
   per_action: SceneCostPerAction[]
   lora?: Record<string, unknown>

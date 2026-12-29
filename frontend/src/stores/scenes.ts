@@ -18,6 +18,7 @@ import type {
   SceneRunResult,
   ScenesListResponse,
   SceneNetworkScope,
+  SceneNote,
   SceneSchemaResponse,
   SceneSingleResponse,
   SceneTargetKindOption,
@@ -52,7 +53,8 @@ export function defaultActionForKind(kind: SceneActionKind, schema: SceneEditorS
     const params: Record<string, number | string | boolean | null> = {}
     for (const v of meta.vars) {
       const ui = meta.ui?.[v]
-      if (ui?.widget === 'toggle') params[v] = false
+      if (typeof ui?.default === 'number') params[v] = ui.default
+      else if (ui?.widget === 'toggle') params[v] = false
       else if (ui?.widget === 'select' && Array.isArray(ui.options) && ui.options.length > 0) {
         const first = ui.options[0]!.value
         params[v] = typeof first === 'number' ? first : Number(first) || (first as string)
@@ -342,11 +344,10 @@ export const useScenesStore = defineStore('scenes', () => {
   }
 
   /** Cost estimate for the current draft. Recomputed (debounced) every
-   *  time the draft *content* changes; ``error`` non-null means the
+   *  time the draft changes; ``error`` non-null means the
    *  estimator rejected the draft (usually a validation error the
-   *  operator can fix in the editor). Reorder alone does not refetch
-   *  — the runner optimises only within an action, so per-action
-   *  packets / bytes / airtime are reorder-invariant.
+   *  operator can fix in the editor). A reorder refetches as well: the
+   *  figures stay the same, but the notes depend on the order.
    *
    *  ``cost.per_action`` is kept in input-call order for legacy reads;
    *  ``costByAction`` is the post-reorder-safe lookup that the editor
@@ -362,6 +363,8 @@ export const useScenesStore = defineStore('scenes', () => {
     network_scope_mode?: SceneCostResponse['network_scope_mode']
   } | null>(null)
   const costByAction = ref<Map<SceneAction, SceneCostPerAction>>(new Map())
+  /** Notes of the same estimate, by action reference as well. */
+  const notesByAction = ref<Map<SceneAction, SceneNote[]>>(new Map())
   const costError = ref<string | null>(null)
   const costLoading = ref(false)
 
@@ -371,6 +374,16 @@ export const useScenesStore = defineStore('scenes', () => {
    *  estimate (newly added since the last fetch). */
   function getActionCost(action: SceneAction): SceneCostPerAction | undefined {
     return costByAction.value.get(action)
+  }
+
+  function getActionNotes(action: SceneAction): SceneNote[] {
+    return notesByAction.value.get(action) ?? []
+  }
+
+  /** Why an action of the last run did not work, if it did not. */
+  function getActionError(action: SceneAction): string | undefined {
+    const p = _progressForAction(action)
+    return p?.state === 'error' || p?.state === 'degraded' ? p.error : undefined
   }
 
   const isDirty = computed(() => {
@@ -733,6 +746,7 @@ export const useScenesStore = defineStore('scenes', () => {
     if (!d || d.actions.length === 0) {
       cost.value = null
       costByAction.value = new Map()
+      notesByAction.value = new Map()
       costError.value = null
       return
     }
@@ -753,6 +767,8 @@ export const useScenesStore = defineStore('scenes', () => {
       })) as Partial<SceneCostResponse> & { error?: string }
       if (!res?.ok || !res.total || !res.per_action) {
         costError.value = typeof res?.error === 'string' ? res.error : 'Estimate failed.'
+        // The figures stay, but the notes would describe another scene.
+        notesByAction.value = new Map()
         return
       }
       cost.value = {
@@ -769,6 +785,12 @@ export const useScenesStore = defineStore('scenes', () => {
         m.set(actionsAtCall[i]!, res.per_action[i]!)
       }
       costByAction.value = m
+      const notes = new Map<SceneAction, SceneNote[]>()
+      for (const note of res.notes ?? []) {
+        const action = actionsAtCall[note.index]
+        if (action) notes.set(action, [...(notes.get(action) ?? []), note])
+      }
+      notesByAction.value = notes
       costError.value = null
     } catch {
       costError.value = 'Estimate failed (network).'
@@ -858,6 +880,8 @@ export const useScenesStore = defineStore('scenes', () => {
     cost,
     costByAction,
     getActionCost,
+    getActionNotes,
+    getActionError,
     costError,
     costLoading,
     loadSchema,

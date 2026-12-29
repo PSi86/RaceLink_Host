@@ -20,6 +20,7 @@ import logging
 from typing import Optional
 
 from ..domain import USER_FLAG_KEYS, build_flags_byte
+from ..domain.flags import RL_FLAG_KEEP_DIMMING, RL_FLAGS_STATE_MASK
 from ..transport import mac_last3_from_hex
 from ..transport.broadcast_fanout import (
     broadcast_fanout,
@@ -178,6 +179,13 @@ class ControlService:
         return False, reached
 
     @staticmethod
+    def _note_flags_sent(device, flags: int) -> None:
+        """Mirror the flags of a colour message onto the device it went to."""
+        device.flags = int(flags) & RL_FLAGS_STATE_MASK
+        if not int(flags) & RL_FLAG_KEEP_DIMMING:
+            device.dimmed = False
+
+    @staticmethod
     def _coerce_preset_values(flags, preset_id, brightness, *, fallback=None):
         if fallback is not None:
             flags = fallback.flags if flags is None else flags
@@ -190,7 +198,7 @@ class ControlService:
             try:
                 if (int(getattr(device, "groupId", 0)) & 0xFF) != group_id or not reached(device):
                     continue
-                device.flags = flags
+                self._note_flags_sent(device, flags)
                 device.presetId = preset_id
                 device.brightness = brightness
             except Exception:
@@ -224,7 +232,7 @@ class ControlService:
         ``rl_effect`` actions) shouldn't overwrite that.
         """
         try:
-            dev.flags = int(flags) & 0xFF
+            self._note_flags_sent(dev, flags)
             mode = params.get("mode")
             if mode is not None:
                 dev.effectId = int(mode) & 0xFF
@@ -326,7 +334,7 @@ class ControlService:
         ), "sendDevicePreset"):
             return False
 
-        target_device.flags = flags_b
+        self._note_flags_sent(target_device, flags_b)
         target_device.presetId = preset_b
         target_device.brightness = brightness_b
         logger.debug(
@@ -388,8 +396,8 @@ class ControlService:
 
         Flag handling is identical to :meth:`send_control` (protocol
         contract, ``racelink_proto.h`` byte 1 on both opcodes). Honours the
-        four user-intent flags from ``params``: ``arm_on_sync``, ``force_tt0``,
-        ``force_reapply``, ``offset_mode``. ``POWER_ON``/``HAS_BRI`` are
+        five user-intent flags from ``params``: ``arm_on_sync``, ``force_tt0``,
+        ``force_reapply``, ``offset_mode``, ``keep_dimming``. ``POWER_ON``/``HAS_BRI`` are
         derived from brightness and never passed through from the caller.
 
         ``target``: forwarded to :meth:`send_group_preset` for cross-network
@@ -408,6 +416,7 @@ class ControlService:
             force_tt0=bool(params.get("force_tt0")),
             force_reapply=bool(params.get("force_reapply")),
             offset_mode=bool(params.get("offset_mode")),
+            keep_dimming=bool(params.get("keep_dimming")),
         )
 
         # B2: propagate the underlying boolean — ``send_group_preset`` /
@@ -606,6 +615,7 @@ class ControlService:
             force_tt0=bool(params.get("force_tt0")),
             force_reapply=bool(params.get("force_reapply")),
             offset_mode=bool(params.get("offset_mode")),
+            keep_dimming=bool(params.get("keep_dimming")),
         )
 
         # Collect the kwargs for build_control_body(). Only pass fields

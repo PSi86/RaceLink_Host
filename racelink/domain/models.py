@@ -7,6 +7,7 @@ import uuid
 from typing import Optional
 
 from .device_types import RL_FLAG_POWER_ON
+from .flags import RL_FLAG_DIMMED, RL_FLAGS_STATE_MASK
 
 
 def default_device_name(mac: str) -> str:
@@ -74,7 +75,10 @@ class RL_Device:
         # effectId: device's currently active segment mode (set by STATUS_REPLY;
         #          was carried in the same wire byte as presetId before the
         #          2026-04-25 rename, but the semantics differ).
-        self.flags: int = int(flags) & 0xFF
+        self.flags: int = int(flags) & RL_FLAGS_STATE_MASK
+        # The node's last status said that a global fade dims it, and no colour
+        # that ends the dimming was sent since. Never set by the host itself.
+        self.dimmed: bool = False
         self.presetId: int = int(presetId) & 0xFF
         self.effectId: int = int(effectId) & 0xFF
         self.brightness: int = int(brightness) & 0xFF
@@ -121,7 +125,9 @@ class RL_Device:
         # (semantics shift to active segment mode index). presetId is no
         # longer touched by status; it remains the host-tracked "what preset
         # have I told this device to load".
-        self.flags = int(flags) & 0xFF if flags is not None else self.flags
+        if flags is not None:
+            self.flags = int(flags) & RL_FLAGS_STATE_MASK
+            self.dimmed = bool(int(flags) & RL_FLAG_DIMMED)
         self.configByte = int(configByte) & 0xFF if configByte is not None else self.configByte
         self.effectId = int(effectId) & 0xFF if effectId is not None else self.effectId
         self.brightness = int(brightness) & 0xFF if brightness is not None else self.brightness

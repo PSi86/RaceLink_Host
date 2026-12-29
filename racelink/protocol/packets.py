@@ -79,6 +79,26 @@ def build_track_fx_body(seat: int, table: int, tag: int, from_group: int, to_gro
     )
 
 
+def build_fade_body(only: bool, groups, fade_id: int, level: int, duration_ms: int) -> bytes:
+    """Serialize an OPC_FADE body (5..22 B): ``P_FadeHead``, then one byte per group.
+
+    ``only``: just the listed groups; otherwise all except them.
+    """
+    groups = [int(g) for g in groups]
+    if len(groups) > LP.FADE_MAX_GROUPS:
+        raise ValueError(f"{len(groups)} groups do not fit into one packet")
+    if only and not groups:
+        raise ValueError("a fade for listed groups needs at least one")
+    head = struct.pack(
+        "<BBBH",
+        LP.FADE_ONLY if only else LP.FADE_EXCEPT,
+        int(fade_id) & 0xFF,
+        int(level) & 0xFF,
+        max(0, min(0xFFFF, int(duration_ms))),
+    )
+    return head + bytes(g & 0xFF for g in groups)
+
+
 def build_config_body(option: int = 0, data0: int = 0, data1: int = 0, data2: int = 0, data3: int = 0) -> bytes:
     return struct.pack("<BBBBB", int(option) & 0xFF, int(data0) & 0xFF, int(data1) & 0xFF, int(data2) & 0xFF, int(data3) & 0xFF)
 

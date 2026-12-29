@@ -23,6 +23,7 @@ from ..domain import (
     state_scope,
     wled_preset_select_options,
 )
+from ..domain import fade
 from ..domain.flags import USER_FLAG_DEFS
 from ..domain.indicators import DEFAULT_INDICATE_DURATION_SEC, IndicatorType
 from ..domain.network_boundary import (
@@ -38,6 +39,7 @@ from ..services import OTAWorkflowService, SpecialsService
 from ..services.scene_cost_estimator import estimate_scene, lora_parameters
 from ..services.scenes_service import (
     GROUP_ID_MAX,
+    KIND_FADE,
     KIND_OFFSET_GROUP,
     KIND_RL_EFFECT,
     KIND_RL_PRESET,
@@ -3255,6 +3257,40 @@ def register_api_routes(bp, ctx):
             return
         validate_scene_scope_consistency(scene, controller=ctx.rl_instance)
 
+    def _scene_groups(network_scope) -> dict:
+        """``{group id: name}`` of the groups a broadcast of a scene can reach."""
+        repo = getattr(ctx.rl_instance, "group_repository", None)
+        if repo is None:
+            return {}
+        explicit = isinstance(network_scope, dict) and network_scope.get("mode") == "explicit"
+        networks = (network_scope.get("network_ids") or ()) if explicit else ()
+        used = set(_known_group_ids_from_ctx())
+        out = {}
+        for gid, group in enumerate(repo.list()):
+            network_id = getattr(group, "network_id", None)
+            if getattr(group, "static_group", 0) or (gid == 0 and gid not in used):
+                continue
+            if not explicit or not network_id or network_id in networks:
+                out[gid] = str(getattr(group, "name", "") or f"group {gid}")
+        return out
+
+    def _check_fades(actions, network_scope) -> None:
+        """Raise ``ValueError`` for a fade that spares every group there is.
+
+        ``actions`` and ``network_scope`` may still be raw. Whatever else is
+        wrong with them is found by the scenes service.
+        """
+        from ..services.scenes_service import (
+            _canonical_actions,
+            _canonical_network_scope,
+        )  # local imports
+        groups = _scene_groups(_canonical_network_scope(network_scope))
+        for number, action in enumerate(_canonical_actions(actions), start=1):
+            if action["kind"] == KIND_FADE and fade.nobody_left(action["target"], groups):
+                raise ValueError(
+                    f"Step {number}, Global Fade: every group is excepted, so nothing would fade"
+                )
+
     @bp.route("/api/scenes", methods=["GET"])
     def api_scenes_list():
         if scenes_service is None:
@@ -3299,6 +3335,16 @@ def register_api_routes(bp, ctx):
                     {"value": "startblock_control", "label": "Startblock Control"},
                 ]},
             },
+            KIND_FADE: {
+                "level": {
+                    "widget": "slider", "min": 0, "max": fade.LEVEL_PCT_MAX, "default": 0,
+                    "label": "Level (% of the brightness each device is set to)",
+                },
+                "duration_ms": {
+                    "widget": "slider", "min": 0, "max": fade.DURATION_MS_MAX, "step": 100,
+                    "default": 2000, "label": "Duration (ms)",
+                },
+            },
             "delay": {"duration_ms": {"widget": "slider", "min": 0, "max": 60000}},
             "sync": {},
         }
@@ -3306,6 +3352,14 @@ def register_api_routes(bp, ctx):
         for entry in get_action_kinds_metadata():
             out = dict(entry)
             out["ui"] = ui_per_kind.get(entry["kind"], {})
+            if entry["kind"] == KIND_FADE:
+                # A fade names its groups in the message, single devices cannot
+                # be addressed. "Except" exists only here.
+                out["target_kinds"] = [
+                    {"value": "broadcast", "label": "All groups"},
+                    {"value": "groups",    "label": "Only these groups"},
+                    {"value": "except",    "label": "All except these groups"},
+                ]
             kinds_out.append(out)
         # Operator-facing labels for target kinds and offset-formula
         # modes (§8b). Carried alongside the wire values so the WebUI
@@ -3385,6 +3439,7 @@ def register_api_routes(bp, ctx):
         if not isinstance(label, str) or not label.strip():
             return jsonify({"ok": False, "error": "label is required"}), 400
         try:
+            _check_fades(body.get("actions"), body.get("network_scope"))
             scene = scenes_service.create(
                 label=label,
                 actions=body.get("actions"),
@@ -3423,7 +3478,13 @@ def register_api_routes(bp, ctx):
         # the new shape; the previous shape lives in the service cache
         # which we can re-fetch via get().
         prev_scene = scenes_service.get(key)
+        stored = prev_scene or {}
         try:
+            _check_fades(
+                body["actions"] if body.get("actions") is not None else stored.get("actions"),
+                body["network_scope"] if body.get("network_scope") is not None
+                else stored.get("network_scope"),
+            )
             scene = scenes_service.update(
                 key,
                 label=body.get("label"),
@@ -3558,6 +3619,11 @@ def register_api_routes(bp, ctx):
             return None
         return getattr(rl, "getDeviceFromAddress", None)
 
+    def _group_of_device(addr):
+        lookup = _device_lookup_for_estimator()
+        device = lookup(addr) if lookup is not None else None
+        return None if device is None else int(getattr(device, "groupId", 0) or 0)
+
     def _scene_cost_payload(scene_dict) -> dict:
         cost = estimate_scene(scene_dict,
                               known_group_ids=_known_group_ids_from_ctx(),
@@ -3584,6 +3650,13 @@ def register_api_routes(bp, ctx):
             scope_mode = "explicit"
         return {
             "ok": True,
+            # What the scene does to its own fades, for the row it concerns.
+            "notes": fade.scene_notes(
+                scene_dict.get("actions") or (),
+                group_names=_scene_groups(scope_field),
+                step_ms=[a.wall_clock_ms for a in cost.per_action],
+                group_of_device=_group_of_device,
+            ),
             "total": {
                 "packets":       cost.total.packets,
                 "bytes":         cost.total.bytes,
@@ -3636,6 +3709,7 @@ def register_api_routes(bp, ctx):
             )  # local imports
             canonical_actions = _canonical_actions(body.get("actions") or [])
             canonical_scope = _canonical_network_scope(body.get("network_scope"))
+            _check_fades(canonical_actions, canonical_scope)
         except ValueError as ex:
             return jsonify({"ok": False, "error": str(ex)}), 400
         scene_dict = {
@@ -3716,6 +3790,10 @@ def register_api_routes(bp, ctx):
                     (saved.get("network_scope") if saved else None)
                     or {"mode": "auto"}
                 )
+            try:
+                _check_fades(canonical_actions, scope)
+            except ValueError as ex:
+                return jsonify({"ok": False, "error": str(ex)}), 400
             scene_dict = {
                 "key": key,
                 "label": (body.get("label") or "draft").strip() or "draft",

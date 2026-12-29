@@ -419,7 +419,16 @@ function onRowSelect(addr: string, ev: Event) {
           <span v-else class="text-muted-foreground">—</span>
         </td>
         <td>{{ effectLabel(row.original.effectId) }}</td>
-        <td>{{ row.original.brightness }}</td>
+        <td>
+          {{ row.original.brightness }}
+          <span
+            v-if="row.original.dimmed"
+            class="tag off"
+            title="Dimmed by a Global Fade, as the device reported it. The next colour ends the dimming."
+          >
+            dimmed
+          </span>
+        </td>
         <td>{{ row.original.voltage_mV }}</td>
         <td>{{ row.original.node_rssi }}</td>
         <td>{{ row.original.node_snr }}</td>

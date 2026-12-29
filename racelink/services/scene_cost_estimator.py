@@ -225,7 +225,8 @@ def estimate_action(action: Mapping[str, Any], *,
         device_lookup=device_lookup,
     )
     for op in plan.ops:
-        cost.add_packet(op.body_bytes)
+        for _ in range(op.packets):
+            cost.add_packet(op.body_bytes)
 
     # Forward planner detail (wire_path, preset_key, etc.) onto the
     # cost dataclass so the WebUI's per-action info row sees the same

@@ -55,7 +55,7 @@ function getVar(varKey: string): number | string | boolean | null {
   <!-- Standard kinds: render one row per declared var. -->
   <div v-else class="grid gap-2 sm:grid-cols-2">
     <label v-for="varKey in vars" :key="varKey" class="flex flex-col gap-1 text-xs text-muted-foreground">
-      <span>{{ varKey }}</span>
+      <span>{{ uiMetaFor(varKey)?.label ?? varKey }}</span>
       <RlSpecialVarInput
         :model-value="getVar(varKey)"
         :ui-meta="uiMetaFor(varKey)"

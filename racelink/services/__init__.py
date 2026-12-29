@@ -5,6 +5,7 @@ import sys
 from .config_service import ConfigService
 from .control_service import ControlService
 from .discovery_service import DiscoveryService
+from .fade_service import FadeService
 from .gateway_service import GatewayService
 from .host_wifi_service import HostWifiService
 from .onboarding_service import OnboardingService
@@ -40,6 +41,7 @@ __all__ = [
     "ControlService",
     "create_host_wifi_service",
     "DiscoveryService",
+    "FadeService",
     "GatewayService",
     "HostWifiService",
     "OnboardingService",

@@ -32,6 +32,7 @@ from .dispatch_planner import (
 from .scene_network_scope import _network_ids_for_target, scene_network_ids
 from .scenes_service import (
     KIND_DELAY,
+    KIND_FADE,
     KIND_OFFSET_GROUP,
     KIND_RL_PRESET,
     KIND_STARTBLOCK,
@@ -367,6 +368,8 @@ class SceneRunnerService:
                 return self._run_delay(index, action, started)
             if kind == KIND_OFFSET_GROUP:
                 return self._run_offset_group(index, action, started)
+            if kind == KIND_FADE:
+                return self._run_fade(index, action, started)
             return ActionResult(
                 index=index, kind=str(kind), ok=False,
                 error="unknown_kind",
@@ -634,6 +637,28 @@ class SceneRunnerService:
         finally:
             self._current_broadcast_scope = prev_scope
             self._broadcast_is_explicit_empty = prev_explicit_empty
+
+    def _run_fade(self, index: int, action: dict, started: int) -> ActionResult:
+        """Hand a fade to :class:`FadeService`, which knows who is in which network.
+
+        "Only these groups" go to the networks they are in, whatever the scope
+        of the scene, like the groups of any other step. "All" and "all except"
+        follow the scope. A fade nobody would see is degraded, like any other
+        step without a receiver; one that a network missed has failed.
+        """
+        op = plan_action_dispatch(action, **self._planner_inputs()).ops[0]
+        if not op.payload["only"] and self._broadcast_blocked(op):
+            result = None
+            error = "the networks of this scene do not exist any more"
+        else:
+            result = self.controller.fade_service.send_fade(
+                target=self._target_for_op(op), **op.payload)
+            error = result.error
+        return ActionResult(
+            index=index, kind=KIND_FADE, ok=error is None, error=error,
+            degraded=bool(result and result.nobody),
+            duration_ms=self._clock_ms() - started,
+        )
 
     def _known_group_ids(self) -> List[int]:
         """Best-effort list of currently-configured group ids.

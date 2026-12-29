@@ -589,7 +589,7 @@ class WebApiScenesRouteTests(unittest.TestCase):
         self.assertEqual(
             kinds,
             {"rl_preset", "rl_effect", "wled_preset", "startblock",
-             "sync", "delay", "offset_group"},
+             "sync", "delay", "offset_group", "fade"},
         )
         # ``flags`` carries ``[{key, label}]`` — same shape as
         # /api/rl-presets/schema so the per-action override block
@@ -609,6 +609,60 @@ class WebApiScenesRouteTests(unittest.TestCase):
             payload,
             "the deprecated flag_keys field was removed in §13",
         )
+
+    # ---- global fade --------------------------------------------------
+
+    def _with_groups(self, *network_ids):
+        """Groups 1, 2, ... in these networks, and the static ones around them."""
+        names = ["Unconfigured", *(f"Gate {i}" for i in range(1, len(network_ids) + 1)), "All WLED Nodes"]
+        self.ctx.rl_instance.group_repository = types.SimpleNamespace(list=lambda: [
+            types.SimpleNamespace(name=name, network_id=nid, static_group=int(name.startswith("All")))
+            for name, nid in zip(names, [None, *network_ids, None])])
+
+    @staticmethod
+    def _fade(*excepted, **scope):
+        target = {"kind": "except", "value": list(excepted)} if excepted else {"kind": "broadcast"}
+        return {"label": "X", **scope, "actions": [
+            {"kind": "fade", "target": target, "params": {"level": 0, "duration_ms": 2000}}]}
+
+    def test_fade_that_spares_everybody_is_refused_everywhere(self):
+        self._with_groups("net-a", "net-a")
+        self._set_body(self._fade(1))
+        self.assertTrue(self._route("/api/scenes", "POST")()["ok"])
+        self._set_body(self._fade(1, 2))
+        for path, method, args in (
+            ("/api/scenes", "POST", ()), ("/api/scenes/<key>", "PUT", ("x",)),
+            ("/api/scenes/estimate", "POST", ()), ("/api/scenes/<key>/run", "POST", ("x",)),
+        ):
+            with self.subTest(f"{method} {path}"):
+                payload, status = self._route(path, method)(*args)
+                self.assertEqual(status, 400)
+                self.assertIn("every group is excepted", payload["error"])
+        self.assertEqual(self.runner.scene_args, [])
+        self.assertEqual(self.ctx.services["scenes"].get("x")["actions"][0]["target"]["value"], [1])
+        self.assertEqual(len(self.ctx.services["scenes"].list()), 1)
+
+    def test_only_the_networks_of_the_scene_count(self):
+        self._with_groups("net-a", "net-b")
+        pinned = {"network_scope": {"mode": "explicit", "network_ids": ["net-a"]}}
+        self._set_body(self._fade(1, **pinned))
+        _payload, status = self._route("/api/scenes/estimate", "POST")()
+        self.assertEqual(status, 400)
+        self._set_body(self._fade(1))
+        self.assertTrue(self._route("/api/scenes/estimate", "POST")()["ok"])
+
+    def test_estimate_tells_what_happens_to_the_fades(self):
+        self._with_groups("net-a", "net-a")
+        self._set_body(self._fade())
+        notes = self._route("/api/scenes/estimate", "POST")()["notes"]
+        self.assertEqual([(n["index"], n["level"]) for n in notes], [(0, "info")])
+        self.assertIn("all groups", notes[0]["text"])
+
+    def test_schema_offers_except_only_for_fades(self):
+        payload = self._route("/api/scenes/editor-schema", "GET")()
+        self.assertEqual([k["kind"] for k in payload["kinds"] if "target_kinds" in k], ["fade"])
+        self.assertNotIn("except", [k["value"] for k in payload["target_kinds"]])
+        self.assertNotIn("fade", payload["offset_group"]["child_kinds"])
 
     # ---- list / get ---------------------------------------------------
 

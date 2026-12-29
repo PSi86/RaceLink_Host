@@ -21,6 +21,7 @@ from racelink.services import (
     ConfigService,
     ControlService,
     DiscoveryService,
+    FadeService,
     GatewayService,
     OnboardingService,
     StartblockService,
@@ -226,6 +227,7 @@ class RaceLink_Host:
         self.startblock_service = StartblockService(self, self.stream_service)
         self.sync_service = SyncService(self, self.gateway_service)
         self.track_effects_service = TrackEffectsService(self)
+        self.fade_service = FadeService(self)
         self.onboarding_service = OnboardingService(self)
         # Stage 3 Part D: gateway bind-state machine. Wired up here so
         # ``_attach_transport`` can call ``evaluate`` during the boot/

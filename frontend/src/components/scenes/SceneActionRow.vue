@@ -7,12 +7,13 @@
 // reserved (will host the Sortable handle later).
 
 import { computed } from 'vue'
-import { ChevronDown, ChevronUp, Copy, GripVertical, X } from 'lucide-vue-next'
+import { ChevronDown, ChevronUp, Copy, GripVertical, Info, TriangleAlert, X } from 'lucide-vue-next'
 
 import { Button } from '@/components/ui/button'
 import SceneActionBody from './SceneActionBody.vue'
 import OffsetGroupActionBody from './OffsetGroupActionBody.vue'
 import SceneFlagsOverride from './SceneFlagsOverride.vue'
+import SceneKeepDimming from './SceneKeepDimming.vue'
 import SceneTargetPicker from './SceneTargetPicker.vue'
 import SceneCostBadge from './SceneCostBadge.vue'
 import ActionInsertZone from './ActionInsertZone.vue'
@@ -22,6 +23,7 @@ import type {
   SceneAction,
   SceneActionKind,
   SceneCostPerAction,
+  SceneNote,
   SceneTarget,
 } from '@/api/types'
 
@@ -33,6 +35,10 @@ const props = defineProps<{
   status?: 'started' | 'ok' | 'error' | 'degraded' | 'skipped' | string
   /** Per-action wire-cost projection from /api/scenes/estimate. */
   cost?: SceneCostPerAction
+  /** What the estimate has to say about this step. */
+  notes?: SceneNote[]
+  /** Why this step did not work in the last run. */
+  error?: string
   /** Measured wall-clock duration from the last run, in ms. */
   actualMs?: number | null
   /** Scene's explicit broadcast scope. Forwarded to the target
@@ -140,12 +146,27 @@ const rowClass = computed(() =>
               <SceneTargetPicker
                 :model-value="action.target"
                 :scope-network-ids="scopeNetworkIds"
+                :kinds="meta?.target_kinds"
                 @update:model-value="setTarget"
               />
             </div>
           </div>
+          <SceneKeepDimming v-if="supportsFlags" :action="action" />
           <SceneFlagsOverride v-if="supportsFlags" :action="action" />
         </template>
+        <p v-if="error" class="text-xs text-destructive">Last run: {{ error }}</p>
+        <p
+          v-for="note in notes"
+          :key="note.text"
+          class="flex items-start gap-1.5 text-xs"
+          :class="note.level === 'warning' ? 'text-warn' : 'text-muted-foreground'"
+        >
+          <component
+            :is="note.level === 'warning' ? TriangleAlert : Info"
+            class="mt-0.5 h-3.5 w-3.5 shrink-0"
+          />
+          {{ note.text }}
+        </p>
       </div>
 
       <!-- Controls + cost-badge column. The badge sits at the top

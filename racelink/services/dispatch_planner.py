@@ -57,16 +57,19 @@ import logging
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
 
-from ..domain.flags import USER_FLAG_KEYS
+from ..domain import fade
+from ..domain.flags import SCENE_FLAG_KEYS
 from ..protocol.packets import (
     SYNC_FLAG_TRIGGER_ARMED,
     build_control_body,
+    build_fade_body,
     build_preset_body,
     build_sync_body,
 )
 from .offset_dispatch_optimizer import WireOp, plan_offset_setup
 from .scenes_service import (
     KIND_DELAY,
+    KIND_FADE,
     KIND_OFFSET_GROUP,
     KIND_RL_PRESET,
     KIND_STARTBLOCK,
@@ -104,11 +107,11 @@ class ActionDispatchPlan:
 
     @property
     def packet_count(self) -> int:
-        return len(self.ops)
+        return sum(op.packets for op in self.ops)
 
     @property
     def total_bytes(self) -> int:
-        return sum(op.body_bytes for op in self.ops)
+        return sum(op.body_bytes * op.packets for op in self.ops)
 
 
 # Type aliases for the lookup callables.
@@ -163,6 +166,8 @@ def plan_action_dispatch(
             rl_preset_lookup=rl_preset_lookup,
             device_lookup=device_lookup,
         )
+    if kind == KIND_FADE:
+        return _plan_fade(action, known_group_ids=known_group_ids)
     if kind in (KIND_RL_PRESET, KIND_WLED_PRESET, KIND_RL_EFFECT,
                 KIND_STARTBLOCK):
         return _plan_effect(
@@ -205,6 +210,29 @@ def _plan_sync() -> ActionDispatchPlan:
             payload={"brightness": 0, "trigger_armed": True},
             body_bytes=len(body),
             sender="send_sync",
+        )],
+    )
+
+
+def _plan_fade(action: Mapping[str, Any], *, known_group_ids: Sequence[int]) -> ActionDispatchPlan:
+    """OPC_FADE as one op: :class:`FadeService` splits it by network and sends
+    every message ``fade.REPEATS`` times. ``packets`` counts what the gateway
+    with the longest list has to send, if all groups were on it."""
+    target, params = action.get("target") or {}, action.get("params") or {}
+    only, groups = target.get("kind") == "groups", list(target.get("value") or ())
+    level = fade.level_to_byte(params.get("level", 0))
+    duration_ms = int(params.get("duration_ms", 0))
+    messages = fade.fade_messages(only, groups, known_group_ids)
+    sizes = [len(build_fade_body(is_only, gids, 0, level, duration_ms)) for is_only, gids in messages]
+    return ActionDispatchPlan(
+        kind=KIND_FADE,
+        ops=[WireOp(
+            opcode="OPC_FADE",
+            target_group=255,
+            payload={"only": only, "groups": groups, "level": level, "duration_ms": duration_ms},
+            body_bytes=max(sizes, default=0),
+            sender="send_fade",
+            packets=len(sizes) * fade.REPEATS,
         )],
     )
 
@@ -470,7 +498,7 @@ def _merge_flags(
     ``SceneRunnerService._merge_flags_into_params`` does today.
     """
     merged: Dict[str, Any] = dict(base_params)
-    for key in USER_FLAG_KEYS:
+    for key in SCENE_FLAG_KEYS:
         if key in override:
             value = bool(override[key])
         else:

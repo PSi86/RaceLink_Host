@@ -14,7 +14,8 @@ Public API:
 Both return ``True`` if at least one gateway sent the packets.
 
 Gateways with older firmware drop unknown opcodes without an answer, and every
-send would block until ``SEND_OUTCOME_TIMEOUT_S``. The seat colours therefore
+send would block until ``SEND_OUTCOME_TIMEOUT_S`` (since protocol 2.2 they
+refuse them). The seat colours therefore
 serve as a probe: a gateway that does not answer gets no track effects until
 the colours are sent again before the next race.
 """
@@ -24,19 +25,15 @@ from __future__ import annotations
 import logging
 import random
 import threading
-import time
 import weakref
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from ..domain.track import GROUP_ID_MAX, GROUP_ID_MIN, group_runs, groups_between, lap_positions
 from ..transport.broadcast_fanout import broadcast_fanout
 from ..transport.gateway_events import LP
+from ..transport.send_retry import RETRY_DELAY_S, send_when_free
 
 logger = logging.getLogger(__name__)
-
-# A busy gateway (one packet on the air, about 50 ms at SF7) rejects a send.
-SEND_ATTEMPTS = 3
-RETRY_DELAY_S = 0.06
 
 
 class TrackEffectsService:
@@ -176,18 +173,10 @@ class TrackEffectsService:
         return any(r.outcome for r in results)
 
     def _send(self, transport, send: Callable[[Any], Any]) -> bool:
-        outcome = None
-        for attempt in range(SEND_ATTEMPTS):
-            if attempt:
-                time.sleep(self._retry_delay_s)
-            outcome = send(transport)
-            if outcome:
-                return True
-            if (outcome.code, outcome.reason) != ("REJECTED", LP.TX_REJECT_TXPENDING):
-                break
-        if outcome.code == "TIMEOUT":
+        outcome = send_when_free(lambda: send(transport), retry_delay_s=self._retry_delay_s)
+        if outcome.code == "TIMEOUT" or outcome.reason == LP.TX_REJECT_UNKNOWN:
             self._mark_silent(transport)
-        return False
+        return bool(outcome)
 
     def _mark_silent(self, transport) -> None:
         self._silent.add(transport)

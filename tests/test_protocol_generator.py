@@ -27,7 +27,7 @@ class ProtocolGeneratorTests(unittest.TestCase):
                 out_path.unlink()
 
         self.assertEqual(generated.PROTO_VER_MAJOR, 2)
-        self.assertEqual(generated.PROTO_VER_MINOR, 1)
+        self.assertEqual(generated.PROTO_VER_MINOR, 2)
         self.assertEqual(generated.SZ_P_IdentifyReply, 9)
         self.assertEqual(generated.SZ_P_StatusReply, 8)
         self.assertEqual(generated.SZ_P_Ack, 3)
