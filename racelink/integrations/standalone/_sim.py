@@ -22,8 +22,10 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
 
 from ...domain import RL_Device, RL_DeviceGroup, RL_Network
+from ...transport import LP
 from ...transport.gateway_events import (
     EV_RF_CHANGED,
     GATEWAY_STATE_IDLE,
@@ -74,11 +76,15 @@ class FakeRfTransport:
     ``_seed_master_state_from_transport`` to render a green master pill — and
     answers the bind service's ``GET_RF_CONFIG`` probe synchronously with its
     configured RF config so the bind record resolves to ``BOUND``.
+
+    ``nodes`` maps a MAC to ``(group, dev_type)``. These nodes answer a search
+    for their group or for 255, and take the group they are sent.
     """
 
     kind = "rf"
 
-    def __init__(self, ident_mac: str, rf_config: dict):
+    def __init__(self, ident_mac: str, rf_config: dict, nodes: dict | None = None):
+        self._sim_nodes = dict(nodes or {})
         self.ident_mac = str(ident_mac).upper()
         self.network_id = None  # stamped by the controller's auto-bind
         self.port = f"SIM:{self.ident_mac}"
@@ -174,16 +180,44 @@ class FakeRfTransport:
     def send_state_request(self) -> bool:
         return True
 
+    # ---- search and group assignment ---------------------------------------
+
+    def _answer(self, ev: dict, after_s: float) -> None:
+        timer = threading.Timer(after_s, self._emit, [ev])
+        timer.daemon = True
+        timer.start()
+
+    def send_get_devices(self, recv3=b"\xFF\xFF\xFF", group_id=255, flags=0) -> SendOutcome:
+        delay = 0.1
+        for mac, (group, dev_type) in list(self._sim_nodes.items()):
+            mac6 = bytes.fromhex(mac)
+            if group_id not in (group, 255) or bytes(recv3) not in (b"\xFF\xFF\xFF", mac6[-3:]):
+                continue
+            self._answer({
+                "opc": LP.OPC_DEVICES, "reply": "IDENTIFY_REPLY", "mac6": mac6, "sender3": mac6[-3:],
+                "groupId": group, "caps": dev_type, "version": 14, "host_rssi": -64, "host_snr": 9,
+            }, delay)
+            delay += 0.05
+        return SendOutcome.success()
+
+    def send_set_group(self, recv3, group_id) -> SendOutcome:
+        for mac, (_group, dev_type) in list(self._sim_nodes.items()):
+            if bytes.fromhex(mac)[-3:] == bytes(recv3):
+                self._sim_nodes[mac] = (int(group_id), dev_type)
+                self._answer({
+                    "opc": LP.OPC_ACK, "reply": "ACK", "ack_of": LP.OPC_SET_GROUP, "ack_status": 0,
+                    "sender3": bytes(recv3),
+                }, 0.1)
+        return SendOutcome.success()
+
     # ---- send path: no-op successes (idle screenshots never dispatch) -----
 
     def _ok(self, *_args, **_kwargs) -> SendOutcome:
         return SendOutcome.success()
 
-    send_get_devices = _ok
     send_get_status = _ok
     send_preset = _ok
     send_wled_preset = _ok
-    send_set_group = _ok
     send_indicate = _ok
     send_control = _ok
     send_config = _ok
@@ -274,6 +308,19 @@ def _devices() -> list:
     ]
 
 
+def _nodes_in_range(network_id: str) -> dict:
+    """What the nodes of a network go by, for the demo of a search."""
+    nodes = {
+        d.addr: (d.groupId, d.dev_type)
+        for d in _devices() if d.network_id == network_id and d.link_online
+    }
+    if network_id == NET_RF_MAIN:
+        nodes["A1B2C3000102"] = (0, _WLED)      # was restarted
+        nodes["A1B2C3000999"] = (0, _WLED)      # new
+        nodes["A1B2C3000888"] = (20, _WLED)     # set up by another host
+    return nodes
+
+
 def _seed_state(rl) -> None:
     rl.network_repository.replace_all(_networks())
     rl.group_repository.replace_all(_groups())
@@ -354,9 +401,12 @@ def _attach_transports(rl) -> None:
     except Exception:
         logger.debug("sim: ethernet attach raised", exc_info=True)
     # Two simulated RF gateways — each binds to its network by gateway_mac.
-    for mac, cfg in ((GW_MAC_NORTH, RF_CONFIG_MAIN), (GW_MAC_SOUTH, RF_CONFIG_CHICANE)):
+    for mac, cfg, nodes in (
+        (GW_MAC_NORTH, RF_CONFIG_MAIN, _nodes_in_range(NET_RF_MAIN)),
+        (GW_MAC_SOUTH, RF_CONFIG_CHICANE, _nodes_in_range(NET_RF_CHICANE)),
+    ):
         try:
-            rl._attach_transport(FakeRfTransport(mac, cfg))
+            rl._attach_transport(FakeRfTransport(mac, cfg, nodes))
         except Exception:
             logger.debug("sim: RF attach raised for %s", mac, exc_info=True)
     # Install SSE hooks + seed each network's master pill from the attached

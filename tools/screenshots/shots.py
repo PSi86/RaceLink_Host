@@ -189,7 +189,22 @@ def _scenes_page(cap) -> None:
         _safe(name, run)
 
 
+def _search_result(cap) -> None:
+    """The simulated nodes answer: one was restarted, one is new, one comes
+    from another host. Changes the devices, so this runs last."""
+    def result():
+        cap.set_viewport(1280, 900)
+        cap.goto("/")
+        cap.click_text("Discover Devices")
+        cap.page.locator("#discover-in").select_option("all")
+        cap.click_text("Start")
+        cap.page.get_by_role("button", name="New search").wait_for(timeout=30000)
+        cap.shot_dialog("dialog_discover_result", "Discover Devices dialog: the devices that have answered")
+    _safe("dialog_discover_result", result)
+
+
 def capture_all(cap) -> None:
     _devices_page(cap)
     _devices_dialogs(cap)
     _scenes_page(cap)
+    _search_result(cap)
