@@ -33,10 +33,12 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog'
 import { Button } from '@/components/ui/button'
+import WaitRow from '@/components/WaitRow.vue'
 import { apiPost } from '@/api/client'
 import { useGatewayStore } from '@/stores/gateway'
 import { useGatewaysStore } from '@/stores/gateways'
 import { useNetworksStore } from '@/stores/networks'
+import { useTaskWaits } from '@/composables/useTaskWaits'
 import { useToast } from '@/composables/useToast'
 
 const props = defineProps<{ open: boolean }>()
@@ -123,6 +125,22 @@ const isRunning = computed(
 const progressMeta = computed<Record<string, unknown>>(
   () => (gatewayStore.task.meta ?? {}) as Record<string, unknown>,
 )
+
+const taskWaits = useTaskWaits()
+
+/** "Channel 3 of 8: 3 · Name" */
+const scanStep = computed(() => {
+  const m = progressMeta.value
+  if (m.stage !== 'switch' && m.stage !== 'dwell') return ''
+  const channel = [m.channel_id, m.name].filter(Boolean).join(' · ')
+  return `Channel ${Number(m.index) + 1} of ${m.total}: ${channel}`
+})
+/** What happens when it does not listen. */
+const scanAction = computed(() => {
+  if (progressMeta.value.stage === 'switch') return 'Switching the gateway to this channel…'
+  if (progressMeta.value.stage === 'restore') return 'Switching the gateway back…'
+  return 'Starting…'
+})
 
 watch(
   () => props.open,
@@ -286,8 +304,7 @@ function close() {
               </td>
               <td class="py-1.5 align-top text-muted-foreground">
                 <span v-if="row.error" class="text-red-400">{{ row.error }}</span>
-                <span v-else>{{ row.responders.length }} reply
-                  <template v-if="row.responders.length !== 1">s</template></span>
+                <span v-else>{{ row.responders.length }} {{ row.responders.length === 1 ? 'reply' : 'replies' }}</span>
               </td>
             </tr>
           </tbody>
@@ -297,18 +314,12 @@ function close() {
       <!-- ===== Running view ===== -->
       <div v-else-if="isRunning" class="text-sm">
         <div class="rounded-md border border-border bg-card/60 p-3 text-xs">
-          <div class="font-semibold">Scanning…</div>
-          <div class="mt-1 text-muted-foreground">
-            Stage:
-            <span class="font-mono">{{ progressMeta.stage || '—' }}</span>
-            <template v-if="progressMeta.channel_id">
-              · Channel
-              <span class="font-mono">{{ progressMeta.channel_id }}</span>
-              <span v-if="progressMeta.name"> ({{ progressMeta.name }})</span>
+          <div class="font-semibold">{{ scanStep || 'Scanning…' }}</div>
+          <div class="mt-2 min-h-8">
+            <template v-if="progressMeta.stage === 'dwell'">
+              <WaitRow v-for="w in taskWaits" :key="w.wait.gateway_id" :name="w.name" :wait="w.wait" />
             </template>
-            <template v-if="typeof progressMeta.index === 'number' && typeof progressMeta.total === 'number'">
-              · {{ progressMeta.index }} / {{ progressMeta.total }}
-            </template>
+            <p v-else class="text-sm text-muted-foreground">{{ scanAction }}</p>
           </div>
         </div>
       </div>

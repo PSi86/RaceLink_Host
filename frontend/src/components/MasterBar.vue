@@ -135,7 +135,12 @@ const taskDetail = computed(() => {
   const dur = t.started_ts && t.ended_ts ? Math.max(0, t.ended_ts - t.started_ts) : null
   const tail = dur !== null ? `(${dur.toFixed(1)}s)` : ''
   const err = t.last_error ? `err: ${t.last_error}` : ''
-  const summary = typeof t.result?.summary === 'string' ? t.result.summary : ''
+  const s = t.result?.summary as string | { channels?: number; responders_total?: number } | undefined
+  const summary = typeof s === 'string'
+    ? s
+    : t.name === 'channel_scan' && s
+      ? `${s.responders_total} answered on ${s.channels} channel${s.channels === 1 ? '' : 's'}`
+      : ''
   const res = summary || (t.result ? JSON.stringify(t.result) : '')
   return [`${t.name} ${t.state}`, tail, err || res].filter(Boolean).join(' · ')
 })

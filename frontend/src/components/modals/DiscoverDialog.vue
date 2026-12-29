@@ -18,6 +18,7 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog'
 import { Button } from '@/components/ui/button'
+import WaitRow from '@/components/WaitRow.vue'
 import { apiPost } from '@/api/client'
 import type { DiscoverResult, FoundDevice, TaskSnapshot } from '@/api/types'
 import { useDevicesStore } from '@/stores/devices'
@@ -26,6 +27,7 @@ import { useGatewayStore } from '@/stores/gateway'
 import { useNetworksStore } from '@/stores/networks'
 import { useToast } from '@/composables/useToast'
 import { useTaskNavigationGuard } from '@/composables/useTaskNavigationGuard'
+import { useTaskWaits } from '@/composables/useTaskWaits'
 import {
   assignState,
   assignText,
@@ -52,6 +54,9 @@ const searchIn = ref<number | 'all'>(0)
 const searching = ref(false)
 const result = ref<DiscoverResult | null>(null)
 const searchError = ref('')
+/** The task before may still be there when the search has just been started. */
+const taskWaits = useTaskWaits()
+const waits = computed(() => (gateway.discoverBusy ? taskWaits.value : []))
 
 /** Group 0 has an entry of its own. */
 const configuredGroups = computed(() => groups.selectableGroups.filter((g) => g.id !== 0))
@@ -255,7 +260,14 @@ function close() {
           </select>
         </div>
 
-        <p v-if="searching" class="text-sm text-muted-foreground">Searching…</p>
+        <div v-if="searching" class="grid gap-3">
+          <WaitRow v-for="w in waits" :key="w.wait.gateway_id" :name="w.name" :wait="w.wait" />
+          <p class="text-sm text-muted-foreground" role="status">
+            {{ waits.length > 0 && waits.every((w) => w.wait.done)
+              ? 'Search finished, preparing the result…'
+              : 'A bar is full again after every answer. The search is over when all bars are empty.' }}
+          </p>
+        </div>
         <p v-else-if="searchError" class="text-sm text-red-400">{{ searchError }}</p>
 
         <DialogFooter>

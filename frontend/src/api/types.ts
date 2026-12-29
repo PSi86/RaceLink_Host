@@ -86,6 +86,22 @@ export interface TaskMeta {
   baseUrl?: string
 }
 
+/** What a search waits for on one gateway. */
+export interface TaskWait {
+  gateway_id: string
+  /** The question is repeated until no further device answers. */
+  round: number
+  rounds: number
+  /** Different devices so far, over all rounds. */
+  answered: number
+  /** The round ends after ``remaining_s`` of ``window_s`` unless a further
+   *  answer arrives. Worked out by the host for every snapshot. Null while the
+   *  question is being sent and when the search is done. */
+  window_s: number | null
+  remaining_s: number | null
+  done: boolean
+}
+
 export interface TaskSnapshot {
   /** Counts up with every task since the host has started. */
   id?: number
@@ -104,6 +120,8 @@ export interface TaskSnapshot {
    *  offset on the firmware-update timer). Null until the task is
    *  started. Frozen at the final value when state is ``done``/``error``. */
   elapsed_s?: number | null
+  /** Only searches report this (discover, channel scan). */
+  waits?: TaskWait[]
   rx_replies?: number
   rx_window_events?: number
   rx_count_delta_total?: number
