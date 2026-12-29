@@ -74,13 +74,17 @@ def check_group_name(name: Any) -> str:
     return text
 
 
-def append_group(groups: list, group: Any) -> int:
-    """Add a group behind the last number and return its number."""
+def check_free_number(groups: Sequence[Any]) -> None:
     if len(groups) > GROUP_NUMBER_MAX:
         raise GroupLayoutError(
             f"no free group number, {GROUP_NUMBER_MAX} is the last one. "
             'Close the gaps in "Manage groups" first.'
         )
+
+
+def append_group(groups: list, group: Any) -> int:
+    """Add a group behind the last number and return its number."""
+    check_free_number(groups)
     groups.append(group)
     return len(groups) - 1
 

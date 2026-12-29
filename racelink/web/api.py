@@ -53,7 +53,7 @@ from ..services import OTAWorkflowService, SpecialsService
 from ..services.group_change_gate import CHANGE_REFUSED
 from ..services.rf_migration_service import _rf_equal
 from ..services.scene_cost_estimator import estimate_scene, lora_parameters
-from ..services.search_result import describe_answers, groups_before
+from ..services.search_result import describe_answers, groups_before, search_summary
 from ..services.scenes_service import (
     GROUP_ID_MAX,
     KIND_FADE,
@@ -2159,20 +2159,25 @@ def register_api_routes(bp, ctx):
             result = ctx.rl_instance.searchDevices(
                 groupFilter=discovery_filter, addToGroup=add_to_group,
                 on_wait=ctx.tasks.wait_reporter(),
+                newGroupName=body.get("newGroupName") if created_gid is not None else None,
             )
             nodes = describe_answers(
-                ctx.rl_instance, before, result["answers"], since,
+                ctx.rl_instance, before, result["answers"], since, result["left_out"],
             )
+            created = [gid for gid in (created_gid, *result["created_groups"]) if gid is not None]
             # The devices found for the first time, and the groups they are in.
             scopes = {state_scope.DEVICES, state_scope.DEVICE_MEMBERSHIP}
+            if created:
+                scopes.add(state_scope.GROUPS)
             _save_groups_quietly("discover", scopes=scopes)
             _sse_refresh(ctx, scopes)
             return {
                 "found": result["found"],
                 # For the status line, in place of the whole result.
-                "summary": f"{len(nodes)} device{'s' if len(nodes) != 1 else ''} answered",
+                "summary": search_summary(nodes),
                 "nodes": nodes,
                 **asked,
+                "createdGroupIds": created,
             }
 
         asked = {

@@ -19,6 +19,7 @@ from racelink.domain import (
     reclaim_numbers,
     state_scope,
 )
+from racelink.domain.group_numbers import GroupLayoutError, check_free_number, check_group_name
 from racelink.domain.node_config import MAC_FILTER_BIT, OPT_FORGET_MASTER
 from racelink.domain.rf_channels import refresh_channel_id
 from racelink.services import (
@@ -1794,8 +1795,12 @@ class RaceLink_Host:
         targetDevice: Optional[RL_Device] = None,
         addToGroup: int = -1,
         on_wait=None,
+        newGroupName: Optional[str] = None,
     ) -> dict:
         """:meth:`getDevices` with everything the search has found out.
+
+        Devices of another network than ``addToGroup`` are not put into it.
+        With ``newGroupName`` they get a new group, one for every network.
 
         ``on_wait`` is told what the search is waiting for, see
         :meth:`DiscoveryService.discover_devices`.
@@ -1807,15 +1812,80 @@ class RaceLink_Host:
             rounds=rf_timing.SEARCH_MAX_ROUNDS,
             first_answer_wait=self._first_answer_wait_s,
             on_wait=on_wait,
+            new_group_name=newGroupName,
         )
+        self._notify(self._search_summary(result))
+        return result
+
+    def _search_summary(self, result: dict) -> str:
+        """What a search has found and changed, in one text for the operator."""
         found = int(result.get("found", 0) or 0)
-        # Plan P2-8: `_notify` already handles the "no ui" case, so the local
-        # hasattr guards are redundant -- drop them.
-        if 0 < addToGroup < 255:
-            msg = "Device Discovery finished with {} devices found and added to GroupId: {}".format(found, addToGroup)
-        else:
-            msg = "Device Discovery finished with {} devices found.".format(found)
-        self._notify(msg)
+        if not found:
+            return "Search finished, no device found."
+        text = f"Search finished, {found} device{'' if found == 1 else 's'} found."
+
+        def are(count: int) -> str:
+            return "it is" if count == 1 else "they are"
+
+        groups = self.group_repository.list()
+        unconfirmed: list[str] = []
+        members: dict[int, int] = {}
+        for addr, number in (result.get("put_into") or {}).items():
+            dev = self.getDeviceFromAddress(addr)
+            if dev.group_pending:
+                unconfirmed.append(str(dev.name or addr))
+            else:
+                members[number] = members.get(number, 0) + 1
+        for number, count in members.items():
+            which = "the new group" if number in result.get("created_groups", ()) else "group"
+            text += f" {count} {are(count).split()[1]} now in {which} '{groups[number].name}'."
+        if unconfirmed:
+            many = len(unconfirmed)
+            text += (f" Not confirmed by {', '.join(unconfirmed)}, {are(many)} told again when "
+                     f"{'it answers' if many == 1 else 'they answer'} next.")
+
+        left_out = []
+        for addr in result.get("left_out") or ():
+            dev = self.getDeviceFromAddress(addr)
+            net = self.network_repository.get_by_id(dev.network_id) if dev.network_id else None
+            left_out.append(f"{dev.name or addr} ({f'network {net.name}' if net is not None else 'no network'})")
+        if result.get("problem"):
+            text += f" Not in a group: {', '.join(left_out)}. {result['problem']}"
+        elif left_out and (members or unconfirmed):
+            text += f" Not in it, because {are(len(left_out))} in another network: {', '.join(left_out)}."
+        elif left_out:
+            text += f" None was put into the group, it can only be in one network: {', '.join(left_out)}."
+        return text
+
+    def searchIntoGroup(self, groupId: Optional[int] = None, newGroupName: Optional[str] = None) -> Optional[dict]:
+        """Search for devices without a group and put them into one.
+
+        For a page without tasks of its own, like the RaceLink panel in
+        RotorHazard: it creates the group, saves, and tells the operator what
+        has happened. Without ``groupId`` the devices get a new group named
+        ``newGroupName``, one for every network, and none if nothing answers.
+
+        Returns the result of the search, ``None`` if there was none.
+        """
+        try:
+            groups = self.group_repository.list()
+            if self._task_manager is not None and self._task_manager.is_running():
+                raise GroupLayoutError("RaceLink is busy with something else, try again in a moment.")
+            if groupId is not None and not (int(groupId) and group_exists(groups, groupId)):
+                raise GroupLayoutError("The chosen group does not exist any more, choose another one.")
+            if groupId is None:
+                newGroupName = check_group_name(newGroupName)
+                check_free_number(groups)
+        except GroupLayoutError as ex:
+            self._notify(f"No search: {ex}")
+            return None
+        result = self.searchDevices(
+            groupFilter=0, addToGroup=-1 if groupId is None else int(groupId),
+            newGroupName=newGroupName if groupId is None else None,
+        )
+        if result.get("found"):
+            self.save_to_db({}, scopes={
+                state_scope.GROUPS, state_scope.DEVICES, state_scope.DEVICE_MEMBERSHIP})
         return result
 
     def _first_answer_wait_s(self, transport) -> float:

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import time
-from typing import Any, Mapping
+from typing import Any, Collection, Mapping
 
 from ..transport import LP
 from . import rf_timing
@@ -38,11 +38,13 @@ def groups_before(controller) -> dict[str, int]:
 
 def describe_answers(
     controller, before: Mapping[str, int], answers: Mapping[str, int], since: float,
+    left_out: Collection[str] = (),
 ) -> list[dict[str, Any]]:
     """Say for every answer what the device had reported and what has become of it.
 
     ``answers`` maps the MAC to the number the device has reported, ``since``
-    is the time the search began. Waits for the groups that are being sent
+    is the time the search began, ``left_out`` are the devices that were not put
+    into the group asked for, because they are in another network. Waits for the groups that are being sent
     because of the search, so that the result says what has happened, not what
     is intended.
     """
@@ -66,8 +68,19 @@ def describe_answers(
             "group_before": before.get(addr),
             "group": int(dev.groupId),
             "outcome": _outcome(dev, int(reported), before.get(addr), since),
+            "left_out": addr in left_out,
         })
     return sorted(rows, key=lambda row: (row["group"], str(row["name"])))
+
+
+def search_summary(rows: list[dict[str, Any]]) -> str:
+    text = f"{len(rows)} device{'s' if len(rows) != 1 else ''} answered"
+    left_out = sum(row["left_out"] for row in rows)
+    if left_out and left_out == len(rows) and len({row["network_id"] for row in rows}) > 1:
+        return f"{text} from several networks, the group can only be in one"
+    if left_out:
+        return f"{text}, {left_out} {'is' if left_out == 1 else 'are'} in another network than the group"
+    return text
 
 
 def _outcome(dev, reported: int, group_before, since: float) -> str:
