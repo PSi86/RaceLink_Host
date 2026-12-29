@@ -791,10 +791,18 @@ class RaceLink_Host:
             config_list_groups = [obj.__dict__ for obj in self.backup_group_repository.list()]
 
         loaded_groups = []
+        used_uids: set[str] = set()
         for group in config_list_groups:
             logger.debug(group)
             group_dev_type = group.get("dev_type", group.get("device_type", 0))
-            grp = RL_DeviceGroup(group["name"], group["static_group"], group_dev_type)
+            uid = str(group.get("uid") or "")
+            if not uid or uid in used_uids:
+                # Stored by a version without uids. The new one has to be
+                # saved, or the group would get another one at every start.
+                uid = ""
+                needs_migration_save = True
+            grp = RL_DeviceGroup(group["name"], group["static_group"], group_dev_type, uid=uid)
+            used_uids.add(grp.uid)
             net_id = group.get("network_id")
             if net_id:
                 grp.network_id = str(net_id)

@@ -225,7 +225,12 @@ class RL_DeviceGroup:
         network_id: Optional[str] = None,
         lap_pct: Optional[float] = None,
         deleted: bool = False,
+        uid: Optional[str] = None,
     ):
+        # Stays with the group for good, also when it gets another name or
+        # number and when a snapshot is loaded. The number is what goes out on
+        # the radio; the uid never does.
+        self.uid: str = str(uid) if uid else str(uuid.uuid4())
         self.name: str = name
         self.static_group: int = static_group
         self.dev_type: int = int(dev_type)

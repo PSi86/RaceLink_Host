@@ -91,8 +91,8 @@ class ControllerPersistenceTests(unittest.TestCase):
                     }
                 ],
                 "groups": [
-                    {"name": "G1", "static_group": 0, "dev_type": 0},
-                    {"name": "All WLED Nodes", "static_group": 1, "dev_type": 0},
+                    {"name": "G1", "static_group": 0, "dev_type": 0, "uid": "one"},
+                    {"name": "All WLED Nodes", "static_group": 1, "dev_type": 0, "uid": "all"},
                 ],
             }
         )
