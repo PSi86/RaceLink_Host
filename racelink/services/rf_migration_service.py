@@ -632,9 +632,12 @@ class RfMigrationService:
                 "metadata_flipped": 0,
             },
         }
+        # Restart and check count from the start, although they are left out
+        # when every node answers: the number of steps must not grow on the way.
+        steps = len(offline_set) + (len(push_set) + 2 if push_set else 0)
         self._emit_progress(
             progress_cb, stage="pre-check",
-            index=0, total=len(push_set) + len(offline_set),
+            index=0, total=steps,
             push_count=len(push_set),
         )
 
@@ -646,7 +649,7 @@ class RfMigrationService:
         for idx, mac in enumerate(offline_set):
             self._emit_progress(
                 progress_cb, stage="metadata-only",
-                index=idx + 1, total=len(push_set) + len(offline_set),
+                index=idx + 1, total=steps,
                 mac=mac,
             )
             self._apply_metadata_flip(
@@ -673,7 +676,7 @@ class RfMigrationService:
             self._emit_progress(
                 progress_cb, stage="device-migration",
                 index=len(offline_set) + idx + 1,
-                total=len(push_set) + len(offline_set),
+                total=steps,
                 mac=mac,
             )
             # Pre-resolve the source transport BEFORE flipping
@@ -736,7 +739,6 @@ class RfMigrationService:
         unanswered = [e["mac"] for e in per_device if ack_missing(e)]
         target_transport = self.controller.transport_for_network(target_network_id)
         if unanswered and target_transport is not None:
-            steps = len(push_set) + len(offline_set) + 2
             self._emit_progress(progress_cb, stage="device-restart", index=steps - 1, total=steps)
             wait_for_restart(_REBOOT_WAIT_S, on_wait, target_transport)
             heard = devices_on_channel(

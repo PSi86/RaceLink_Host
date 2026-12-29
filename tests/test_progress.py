@@ -254,7 +254,7 @@ class ProgressTests(StableGroupNumbers):
             )
         self.assertEqual(result["stranded"], [], result)
         self.assertEqual([(p["stage"], p["index"], p["total"]) for p in progress],
-                         [("pre-check", 0, 1), ("device-migration", 1, 1),
+                         [("pre-check", 0, 3), ("device-migration", 1, 3),
                           ("device-restart", 2, 3), ("verification", 3, 3)])
         self.assertEqual(waits[:4], ["reply", "reply", "reply", "restart"])
         self.assertEqual(set(waits[4:]), {"search"})
