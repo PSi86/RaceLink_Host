@@ -146,7 +146,7 @@ class PlanTests(unittest.TestCase):
             device_repository=types.SimpleNamespace(list=lambda: [device]))
         controller.dimming_watch = DimmingWatch(controller, None)
         device = types.SimpleNamespace(addr="AABBCCDDEEFF", groupId=1, flags=0, brightness=0,
-                                       effectId=0, presetId=0, dimmed=True)
+                                       effectId=0, presetId=0, dimmed=True, network_id=None)
         service = ControlService(controller, None)
         service.send_control(**op.payload)
         service.send_wled_preset(targetGroup=1, params={"presetId": 1, "keep_dimming": True})

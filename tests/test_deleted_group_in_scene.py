@@ -13,6 +13,7 @@ import unittest
 from unittest import mock
 
 from racelink.domain.fade import scene_notes
+from racelink.services.fade_service import FadeResult
 from racelink.services.scene_network_scope import _network_ids_for_target
 from racelink.services.scene_runner_service import SceneRunnerService
 from racelink.services.scenes_service import SceneService
@@ -55,7 +56,7 @@ class DeletedGroup(unittest.TestCase):
         self.fades = []
         fade_service = mock.Mock()
         fade_service.send_fade.side_effect = lambda **kw: (
-            self.fades.append((kw["only"], list(kw["groups"]))) or types.SimpleNamespace(error=None, nobody=False))
+            self.fades.append((kw["only"], list(kw["groups"]))) or FadeResult())
         devices = [types.SimpleNamespace(addr=f"{g}", groupId=g) for g in KNOWN]
         self.controller = types.SimpleNamespace(
             device_repository=types.SimpleNamespace(list=lambda: devices),
