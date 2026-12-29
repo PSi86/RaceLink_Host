@@ -45,11 +45,20 @@ class FakeGatewayService:
         self.next_set_node_result = {"ok": True, "ack_status": 0}
         self.next_set_gateway_result = {"ok": True, "reason_name": "ok"}
 
-    def set_gateway_rf_config(self, rf_config, *, persist=True, timeout_s=None):
+    def query_gateway_rf_config(self, *, transport=None):
+        return {"ok": True, "rf_config": dict(_NEW_CFG)}
+
+    def set_off_channel(self, transport, off):
+        pass
+
+    def query_node_rf_config(self, mac, **_kw):
+        return {"ok": False}
+
+    def set_gateway_rf_config(self, rf_config, *, persist=True, timeout_s=None, transport=None):
         self.calls.append(("gw", persist, dict(rf_config)))
         return dict(self.next_set_gateway_result)
 
-    def set_node_rf_config(self, mac, rf_config, *, timeout_s=None, on_wait=None):
+    def set_node_rf_config(self, mac, rf_config, *, timeout_s=None, on_wait=None, transport=None):
         self.calls.append(("node", mac, dict(rf_config)))
         return dict(self.next_set_node_result)
 
@@ -204,7 +213,7 @@ class CaseBMigrateTests(unittest.TestCase):
         )
         # First push succeeds, second fails.
         calls_state = {"n": 0}
-        def set_node(mac, rf_config, *, timeout_s=None, on_wait=None):
+        def set_node(mac, rf_config, *, timeout_s=None, on_wait=None, transport=None):
             calls_state["n"] += 1
             controller.gateway_service.calls.append(("node", mac, dict(rf_config)))
             if calls_state["n"] == 1:
@@ -274,9 +283,9 @@ class CaseBMigrateTests(unittest.TestCase):
 
         self.assertFalse(result["ok"])
         self.assertEqual(result["stage"], "gw-volatile-old-failed")
-        # Only the first gateway call was made; no node push, no
-        # persist-switch follow-on.
-        self.assertEqual(len(controller.gateway_service.calls), 1)
+        # No node push, no persist-switch follow-on. It may have changed all
+        # the same, so it is sent back to where it was.
+        self.assertEqual(controller.gateway_service.calls, [("gw", False, _OLD_CFG), ("gw", False, _NEW_CFG)])
 
 
 class CaseCAlignGatewayTests(unittest.TestCase):

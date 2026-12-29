@@ -10,6 +10,7 @@ vi.mock('@/api/client', () => ({
   apiPost: post, apiGet: get, apiPut: vi.fn(), apiDelete: vi.fn(),
 }))
 
+import { useGatewaysStore } from '@/stores/gateways'
 import { useNetworksStore } from '@/stores/networks'
 import OnboardingWizardDialog from './OnboardingWizardDialog.vue'
 
@@ -33,6 +34,7 @@ async function openCase(letter: string) {
 }
 
 beforeEach(() => {
+  vi.clearAllMocks()
   setActivePinia(createPinia())
   post.mockResolvedValue({ ok: true, task: { id: 1, name: 'x' } })
   get.mockResolvedValue({ ok: true, rf_config: { freq_hz: 868_200_000, ...rf } })
@@ -65,6 +67,7 @@ describe('OnboardingWizardDialog', () => {
       params: {
         old_rf_config: { freq_hz: 868_700_000, ...rf },
         new_rf_config: { freq_hz: 868_200_000, ...rf },
+        network_id: null,
         target_macs: null,
       },
     })
@@ -83,5 +86,51 @@ describe('OnboardingWizardDialog', () => {
     const wrapper = await openCase('C')
     expect(wrapper.findAll('select')[1]!.text()).toContain('868.200')
     expect(wrapper.findAll('select')[1]!.text()).not.toContain('868.700')
+  })
+
+  describe('with two gateways', () => {
+    beforeEach(() => {
+      const record = (ident: string, id: string, name: string) => ({
+        ident_mac: ident, state: 'bound' as const, network_id: id, network_name: name, token: '',
+      })
+      useNetworksStore().networks = [
+        { id: 'a', name: 'Track', kind: 'rf' }, { id: 'b', name: 'Start', kind: 'rf' },
+      ] as never
+      const gateways = useGatewaysStore()
+      gateways.records = {
+        GWA: record('GWA', 'a', 'Track'), GWB: record('GWB', 'b', 'Start'),
+        'ETH:c': record('ETH:c', 'c', 'Pit Lane'),
+      }
+      get.mockImplementation((url: string) => Promise.resolve({
+        ok: true, rf_config: { freq_hz: url.includes('GWB') ? 868_200_000 : 867_700_000, ...rf },
+      }))
+    })
+
+    it.each([['B', 'Start migration'], ['C', 'Align gateway']])('case %s asks for the network', async (letter, go) => {
+      const wrapper = await openCase(letter)
+      const button = () => wrapper.findAll('button').find((b) => b.text() === go)!
+      const choice = wrapper.find('[data-test=network]')
+      expect(choice.text()).toContain('Track')
+      expect(choice.text()).not.toContain('Pit Lane')
+      if (letter === 'B') {
+        await wrapper.findAll('select')[2]!.findAll('option').find((o) => o.text().includes('868.700'))!.setValue()
+      }
+      expect(button().attributes('disabled')).toBeDefined()
+
+      await choice.setValue('b')
+      await flushPromises()
+      expect(get).toHaveBeenLastCalledWith('/api/gateways/GWB/rf_config')
+      expect(button().attributes('disabled')).toBeUndefined()
+      await button().trigger('click')
+      await flushPromises()
+      const { params } = post.mock.calls[0]![1]
+      expect(params.network_id).toBe('b')
+      expect((params.new_rf_config ?? params.device_rf_config).freq_hz).toBe(868_200_000)
+    })
+  })
+
+  it('does not ask while there is one gateway', async () => {
+    const wrapper = await openCase('B')
+    expect(wrapper.find('[data-test=network]').exists()).toBe(false)
   })
 })

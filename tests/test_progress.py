@@ -264,8 +264,7 @@ class ProgressTests(StableGroupNumbers):
 
     def test_pair_assistant(self):
         self.device(NODE_1, 3)
-        self.attach({NODE_1: 0})
-        cfg = dict(_NEW_CFG)
+        cfg = dict(self.attach({NODE_1: 0})._rf_config)  # other settings are refused, the node is here
         for case, params, expected in (
             ("B", {"old_rf_config": cfg, "new_rf_config": cfg},
              ["gw-volatile-old", "discover-old", "push", "gw-persist-new", "wait-reboot", "verification"]),
@@ -278,7 +277,7 @@ class ProgressTests(StableGroupNumbers):
                 self.run_task("/api/onboarding/repair", case=case, params=params)
             steps = [(m, w) for m, w in self.steps_of() if "index" in m]
             self.assertEqual([(m["stage"], m["index"], m["total"]) for m, _ in steps],
-                             [(stage, i, len(expected)) for i, stage in enumerate(expected, 1)])
+                             [(stage, i, len(expected)) for i, stage in enumerate(["pre-check", *expected])])
             kinds = {m["stage"]: {w[0]["kind"] for w in waits if w} for m, waits in steps}
             self.assertEqual(kinds["wait-reboot"], {"restart"})
             if case == "B":

@@ -10,8 +10,9 @@
 //      migration (volatile gw → discover → per-node push → persist gw).
 //   C) Gateway -> device settings — gateway-only switch, natural
 //      re-discovery follows.
-//   D) Settings unknown — wizard shows recovery hints (Channel-Scan
-//      arrives in Stage 3).
+//   D) Settings unknown — points at the Channel Scan.
+//
+// B and C are done by one gateway, that of the chosen network.
 //
 // Trigger is manual via the 🔧 button in the AppHeader; no auto-popup
 // per operator decision 2026-05-20.
@@ -34,6 +35,7 @@ import {
 import { Button } from '@/components/ui/button'
 import { apiGet, apiPost } from '@/api/client'
 import { useToast } from '@/composables/useToast'
+import { useGatewaysStore } from '@/stores/gateways'
 import { useNetworksStore } from '@/stores/networks'
 import type { Channel, RetiredChannel, RfConfig } from '@/api/types'
 
@@ -52,12 +54,18 @@ const emit = defineEmits<{ (e: 'update:open', value: boolean): void }>()
 
 const toast = useToast()
 const networks = useNetworksStore()
+const gateways = useGatewaysStore()
 
 const step = ref<1 | 2>(1)
 const selectedCase = ref<CaseKey | null>(null)
 const submitting = ref(false)
 const gatewayLoaded = ref(false)
-const currentGatewayCfg = ref<RfConfig | null>(null)
+
+/** The network whose gateway does B or C. */
+const networkId = ref<string | null>(null)
+const rfGateways = computed(() => gateways.list.filter((g) => !g.ident_mac.startsWith('ETH:')))
+const mustChoose = computed(() => rfGateways.value.length > 1)
+const networkChoices = computed(() => rfGateways.value.filter((g) => g.network_id))
 
 // Case B picks — two channels (old / new).
 const oldPick = ref<ChannelPick>({ region: 'EU868', channelId: null })
@@ -148,25 +156,35 @@ watch(
     } catch {
       // swallow — pre-fill falls back to defaults.
     }
-    // Pre-load the gateway's current config so Case B/C picks default
-    // to "what the gateway has right now" — that's almost always the
-    // operator's intended NEW config.
-    try {
-      const r = await apiGet('/api/gateway/rf_config') as { ok?: boolean; rf_config?: RfConfig }
-      if (r?.ok && r.rf_config) {
-        currentGatewayCfg.value = r.rf_config
-        const found = reverseFindChannel(r.rf_config)
-        if (found) {
-          newPick.value = { ...found }
-          devicePick.value = { ...found }
-        }
-        gatewayLoaded.value = true
-      }
-    } catch {
-      // swallow — defaults still usable.
-    }
+    networkId.value = mustChoose.value ? null : networkChoices.value[0]?.network_id ?? null
+    await loadGatewaySettings()
   },
 )
+
+/** Case B/C picks default to "what the gateway has right now" — that's
+ *  almost always the operator's intended NEW config. */
+async function loadGatewaySettings() {
+  gatewayLoaded.value = false
+  newPick.value = { region: newPick.value.region, channelId: null }
+  devicePick.value = { region: devicePick.value.region, channelId: null }
+  const chosen = networkChoices.value.find((g) => g.network_id === networkId.value)
+  if (mustChoose.value && !chosen) return
+  const asked = networkId.value
+  try {
+    const r = await apiGet(
+      chosen ? `/api/gateways/${encodeURIComponent(chosen.ident_mac)}/rf_config` : '/api/gateway/rf_config',
+    ) as { ok?: boolean; rf_config?: RfConfig }
+    if (asked !== networkId.value || !r?.ok || !r.rf_config) return
+    const found = reverseFindChannel(r.rf_config)
+    if (found) {
+      newPick.value = { ...found }
+      devicePick.value = { ...found }
+    }
+    gatewayLoaded.value = true
+  } catch {
+    // swallow — defaults still usable.
+  }
+}
 
 function close() {
   emit('update:open', false)
@@ -220,6 +238,7 @@ async function runCaseB() {
       params: {
         old_rf_config: oldCfg,
         new_rf_config: newCfg,
+        network_id: networkId.value,
         target_macs: null,
       },
     }) as { ok?: boolean; task?: { id: number; name: string }; error?: string }
@@ -244,7 +263,7 @@ async function runCaseC() {
   try {
     const r = await apiPost('/api/onboarding/repair', {
       case: 'C',
-      params: { device_rf_config: deviceCfg },
+      params: { device_rf_config: deviceCfg, network_id: networkId.value },
     }) as { ok?: boolean; task?: unknown; error?: string }
     if (r?.ok) {
       toast.show('Gateway-align started — gateway will reboot, then re-discover.')
@@ -257,10 +276,11 @@ async function runCaseC() {
   }
 }
 
+const gatewayKnown = computed(() => !mustChoose.value || networkId.value != null)
 const canSubmitB = computed(() =>
-  oldPick.value.channelId != null && newPick.value.channelId != null,
+  gatewayKnown.value && oldPick.value.channelId != null && newPick.value.channelId != null,
 )
-const canSubmitC = computed(() => devicePick.value.channelId != null)
+const canSubmitC = computed(() => gatewayKnown.value && devicePick.value.channelId != null)
 
 function formatPickSummary(pick: ChannelPick): string {
   if (pick.channelId == null) return '— no channel selected —'
@@ -309,7 +329,7 @@ function formatPickSummary(pick: ChannelPick): string {
           <div class="font-semibold">B — Devices on old settings, migrate to new</div>
           <div class="mt-1 text-xs text-muted-foreground">
             Gateway briefly switches to OLD settings, discovers devices, pushes NEW settings per
-            device, then persists NEW on the gateway and reboots. Devices ZUERST, Gateway DANACH.
+            device, then persists NEW on the gateway and reboots. Devices first, then the gateway.
           </div>
         </button>
 
@@ -332,9 +352,7 @@ function formatPickSummary(pick: ChannelPick): string {
         >
           <div class="font-semibold">D — Device settings unknown</div>
           <div class="mt-1 text-xs text-muted-foreground">
-            Channel-Scan is not available yet (Stage 3). Workarounds: factory-reset devices via
-            boot-counter recovery (force three failed boots → NVS wipe), or recover the old
-            settings from a backup.
+            Look for them with the Channel Scan, then come back for case B.
           </div>
         </button>
       </div>
@@ -357,10 +375,23 @@ function formatPickSummary(pick: ChannelPick): string {
       <!-- Case B forms -->
       <div v-if="step === 2 && selectedCase === 'B'" class="grid gap-4">
         <p class="text-sm text-muted-foreground">
-          Devices stay on their old RF settings; new settings are pushed per device, then the
-          gateway switches to the new settings and reboots. The wizard runs the five phases in
-          order; progress shows in the master bar's task pill.
+          The gateway looks for devices with the old settings, gives the new ones to those of
+          its network, then takes them itself and restarts. Progress shows in the master bar.
         </p>
+        <label v-if="mustChoose" class="grid gap-1 text-xs">
+          <span>Network of these devices</span>
+          <select
+            v-model="networkId"
+            data-test="network"
+            class="h-8 rounded-md border border-input bg-background px-2 text-sm"
+            @change="loadGatewaySettings"
+          >
+            <option :value="null">— choose, its gateway does it —</option>
+            <option v-for="g in networkChoices" :key="g.ident_mac" :value="g.network_id">
+              {{ networks.nameOf(g.network_id) }}
+            </option>
+          </select>
+        </label>
 
         <section class="rounded-md border border-border bg-card/40 p-3">
           <h4 class="mb-2 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
@@ -462,9 +493,23 @@ function formatPickSummary(pick: ChannelPick): string {
       <!-- Case C form -->
       <div v-if="step === 2 && selectedCase === 'C'" class="grid gap-3">
         <p class="text-sm text-muted-foreground">
-          The gateway switches to the device-side RF settings and reboots. Devices are not
-          touched; natural re-discovery + auto-pair follow.
+          The gateway switches to the device-side RF settings and reboots, and its network takes
+          them over. Devices are not touched.
         </p>
+        <label v-if="mustChoose" class="grid gap-1 text-xs">
+          <span>Network of these devices</span>
+          <select
+            v-model="networkId"
+            data-test="network"
+            class="h-8 rounded-md border border-input bg-background px-2 text-sm"
+            @change="loadGatewaySettings"
+          >
+            <option :value="null">— choose, its gateway changes —</option>
+            <option v-for="g in networkChoices" :key="g.ident_mac" :value="g.network_id">
+              {{ networks.nameOf(g.network_id) }}
+            </option>
+          </select>
+        </label>
         <section class="rounded-md border border-border bg-card/40 p-3">
           <h4 class="mb-2 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
             Device RF settings (target for the gateway)
@@ -515,8 +560,9 @@ function formatPickSummary(pick: ChannelPick): string {
       <!-- Case D info -->
       <div v-if="step === 2 && selectedCase === 'D'" class="grid gap-3">
         <p class="text-sm text-muted-foreground">
-          A guided Channel-Scan arrives in Stage 3 of the multi-gateway plan. Until then, you
-          can either:
+          The Channel Scan (magnifier in the header) looks for devices on every channel of a region, also
+          on those of earlier versions. With the channel it shows, run case B. If it finds
+          nothing:
         </p>
         <ul class="list-disc pl-6 text-sm text-muted-foreground">
           <li>

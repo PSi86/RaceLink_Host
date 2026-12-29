@@ -121,6 +121,8 @@ class GatewayService:
         # listens on (None for all) and the nodes waiting for their group. See
         # ``hold_group_restores``. Guarded by ``_auto_reassign_lock``.
         self._group_restore_holds: list[tuple[Optional[str], dict[str, tuple]]] = []
+        # Gateways that are on another channel for a moment, see ``set_off_channel``.
+        self._off_channel: set[str] = set()
         # Per-MAC threading.Event signalling "device sent IDENTIFY_REPLY".
         # Used by OTA to gate "next device starts" on "previous device
         # rebooted and re-registered on RaceLink radio". The event is
@@ -1963,6 +1965,10 @@ class GatewayService:
                         inferred_nid = self._network_id_for_gateway_id(
                             ev.get("gateway_id")
                         )
+                        if dev.network_id and str(ev.get("gateway_id") or "").upper() in self._off_channel:
+                            # Its answer on another channel does not say that
+                            # it is in the network of this gateway.
+                            inferred_nid = dev.network_id
                         dev.update_from_identify(
                             ev.get("version"),
                             ev.get("caps"),
@@ -2053,6 +2059,14 @@ class GatewayService:
             # build / test fake) still gets the relocation itself.
             return ""
         return str(getattr(net, "name", "") or "") if net is not None else ""
+
+    def set_off_channel(self, transport, off: bool) -> None:
+        """Whether a gateway looks around on a channel that is not its network's."""
+        ident = str(getattr(transport, "ident_mac", "") or "").upper()
+        if off:
+            self._off_channel.add(ident)
+        else:
+            self._off_channel.discard(ident)
 
     def _relocate_device_network(self, dev, new_nid: str) -> None:
         """Follow a device that turned up on another network's gateway.

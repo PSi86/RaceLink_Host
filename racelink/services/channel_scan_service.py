@@ -47,6 +47,7 @@ from ..domain.rf_channels import (
     list_channels,
     list_retired_channels,
 )
+from .rf_migration_service import _rf_equal
 
 logger = logging.getLogger(__name__)
 
@@ -239,6 +240,7 @@ class ChannelScanService:
                 }
                 result["channels_result"].append(ch_row)
 
+                gw_service.set_off_channel(transport, not _rf_equal(ch_cfg, original_rf))
                 switch = gw_service.set_gateway_rf_config(
                     ch_cfg, persist=False, transport=transport,
                 )
@@ -330,6 +332,7 @@ class ChannelScanService:
                 gw_service.set_gateway_rf_config(
                     original_rf, persist=False, transport=transport,
                 )
+                gw_service.set_off_channel(transport, False)
             except Exception:
                 logger.exception(
                     "ChannelScanService: failed to restore original "

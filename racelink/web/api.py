@@ -1759,9 +1759,13 @@ def register_api_routes(bp, ctx):
         Case B params: {
             "old_rf_config": {...},
             "new_rf_config": {...},
-            "target_macs": [str, ...] | null
+            "target_macs": [str, ...] | null,
+            "network_id": str | null
         }
-        Case C params: {"device_rf_config": {...}}
+        Case C params: {"device_rf_config": {...}, "network_id": str | null}
+
+        ``network_id``: whose gateway does it. May only be left out while a
+        single gateway is attached.
 
         Long-running cases (B and C reboot the gateway) run inside a
         TaskManager job; the response carries the task handle and the
@@ -1788,6 +1792,11 @@ def register_api_routes(bp, ctx):
         if case == "C":
             if not isinstance(params.get("device_rf_config"), dict):
                 return jsonify({"ok": False, "error": "params.device_rf_config dict required"}), 400
+        network_id = params.get("network_id") or None
+        if case != "A":
+            chosen = onboarding.gateway_of(network_id)
+            if "error" in chosen:
+                return jsonify({"ok": False, "error": chosen["error"]}), 400
 
         # Case A: synchronous (short; no gateway reboot).
         if case == "A":
@@ -1811,6 +1820,7 @@ def register_api_routes(bp, ctx):
                 return onboarding.case_b_migrate(
                     old_rf_config=params["old_rf_config"],
                     new_rf_config=params["new_rf_config"],
+                    network_id=network_id,
                     target_macs=params.get("target_macs"),
                     progress_cb=_progress,
                     on_wait=ctx.tasks.wait_reporter(),
@@ -1820,6 +1830,7 @@ def register_api_routes(bp, ctx):
             def _runner():
                 return onboarding.case_c_align_gateway(
                     device_rf_config=params["device_rf_config"],
+                    network_id=network_id,
                     progress_cb=_progress,
                     on_wait=ctx.tasks.wait_reporter(),
                 )

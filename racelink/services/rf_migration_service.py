@@ -198,6 +198,33 @@ def devices_on_channel(
     return heard
 
 
+def ready_to_move(controller, devices, macs, transport, *, on_wait=None, on_found=None) -> set[str]:
+    """Return who answers through ``transport``, ready to take new settings.
+
+    A node that has restarted accepts nothing but a search and a group. Known
+    ones get their group in :func:`devices_on_channel`; one that belongs to
+    no group is told so here, which makes it listen just the same.
+    """
+    here = devices_on_channel(
+        controller, macs, transport, passes=1,
+        first_answer_wait=getattr(controller, "_first_answer_wait_s", None),
+        on_wait=on_wait, on_found=on_found,
+    )
+    greet(controller, [dev for dev in devices if str(dev.addr or "").upper() in here])
+    return here
+
+
+def greet(controller, devices) -> None:
+    """Tell devices without a group so, which makes them listen to this gateway."""
+    for dev in devices:
+        # A group of another host is left alone. Its node listens anyway.
+        if not dev.groupId and dev.foreign_group is None:
+            try:
+                controller.setNodeGroupId(dev, forceSet=True, wait_for_ack=True)
+            except Exception:
+                logger.exception("greet: SET_GROUP raised for %s", dev.addr)
+
+
 def ack_missing(entry: dict) -> bool:
     """True if a push went unanswered, so that the node may have moved."""
     return entry.get("status") == "push_failed" and entry.get("error") == "timeout"
@@ -351,7 +378,12 @@ class RfMigrationService:
         macs = {str(getattr(d, "addr", "") or "").upper() for d in network_devices} - {""}
         # Not counted in ``total``: how many steps follow is only known then.
         self._emit_progress(progress_cb, stage="pre-check", index=0, total=0)
-        here = self._ready_to_move(network_devices, macs, transport, progress_cb, on_wait)
+        here = ready_to_move(
+            self.controller, network_devices, macs, transport, on_wait=on_wait,
+            on_found=lambda found, wanted: self._emit_progress(
+                progress_cb, stage="pre-check", index=0, total=0, found=found, wanted=wanted,
+            ),
+        )
 
         push_set: list = []
         missing: list[str] = []
@@ -458,9 +490,7 @@ class RfMigrationService:
         # The network now expects the new settings. Persist before the
         # reboot wait so a host crash mid-migration still produces a
         # consistent next-boot view.
-        network.rf_config = dict(target)
-        refresh_channel_id(network)
-        self._persist_quietly(f"migration on {network_id}")
+        self.note_new_settings(network, target)
 
         # ---- Wait for the gateway to come back ------------------------
         # The reboot drops the USB link; the controller's reconnect
@@ -1036,30 +1066,6 @@ class RfMigrationService:
 
     # ---- internals ----------------------------------------------------
 
-    def _ready_to_move(self, devices, macs, transport, progress_cb, on_wait) -> set[str]:
-        """Return who answers through ``transport``, ready to take new settings.
-
-        A node that has restarted accepts nothing but a search and a group. Known
-        ones get their group in :func:`devices_on_channel`; one that belongs to
-        no group is told so here, which makes it listen just the same.
-        """
-        here = devices_on_channel(
-            self.controller, macs, transport, passes=1,
-            first_answer_wait=getattr(self.controller, "_first_answer_wait_s", None),
-            on_wait=on_wait,
-            on_found=lambda found, wanted: self._emit_progress(
-                progress_cb, stage="pre-check", index=0, total=0, found=found, wanted=wanted,
-            ),
-        )
-        for dev in devices:
-            # A group of another host is left alone. Its node listens anyway.
-            if str(dev.addr or "").upper() in here and not dev.groupId and dev.foreign_group is None:
-                try:
-                    self.controller.setNodeGroupId(dev, forceSet=True, wait_for_ack=True)
-                except Exception:
-                    logger.exception("RfMigrationService: SET_GROUP raised for %s", dev.addr)
-        return here
-
     def _gateway_rf_config(self, ident_mac: Optional[str]) -> Optional[dict]:
         """Return the settings the gateway last reported, None if unknown."""
         record = self.bind_service.get(ident_mac) if self.bind_service and ident_mac else None
@@ -1077,6 +1083,12 @@ class RfMigrationService:
             import contextlib
             return contextlib.nullcontext()
         return lock
+
+    def note_new_settings(self, network, rf_config: dict) -> None:
+        """The gateway of ``network`` has these settings now, so the network does."""
+        network.rf_config = dict(rf_config)
+        refresh_channel_id(network)
+        self._persist_quietly(f"new settings of {network.id}")
 
     def _persist_quietly(self, why: str) -> None:
         """Best-effort ``save_to_db`` so a mid-migration host crash

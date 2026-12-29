@@ -59,6 +59,9 @@ class _FakeGatewayService:
     which responder set to return.
     """
 
+    def set_off_channel(self, transport, off):
+        self.off_channel = off
+
     def __init__(self, *, query_result=None, switch_result=None,
                  fail_channel_ids=None):
         self.query_result = query_result if query_result is not None else {

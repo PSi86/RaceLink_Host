@@ -131,8 +131,12 @@ export function taskSummary(task: TaskSnapshot): string | undefined {
         `${having('verified', 'pushed').length} changed`,
         [lost.size, 'not found with the new settings'],
         [count(summary.skipped_offline) + count(summary.offline_skipped), 'offline'],
+        [count(r.unknown), 'of other networks or new, left as they are'],
       )
     }
+    case 'onboarding_case_c':
+      if (r.error) return String(r.error)
+      return list(`${summary.discovered ?? 0} found`, [count(r.stranded), 'did not answer'])
     case 'special_config':
       return 'confirmed'
     case 'clear_master_persist':
