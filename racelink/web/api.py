@@ -3182,9 +3182,9 @@ def register_api_routes(bp, ctx):
                   "indicator_type": <int, default IDENTIFY=4>,
                   "duration_sec":   <int, default 5, clamped 0..255> }``.
         ``duration_sec == 0`` cancels a running indicator on the target
-        device(s). Returns ``{"ok": true, "count": N}`` where ``N`` is the
-        number of devices for which a frame was queued — unknown MACs are
-        skipped, missing-transport returns ``count: 0`` without erroring.
+        device(s). Returns ``{"ok": true, "count": N, "failed": [{"mac",
+        "error"}]}`` where ``N`` is the number of devices the message was
+        sent to. No device confirms it.
         """
         body = request.get_json(silent=True) or {}
         macs = body.get("macs")
@@ -3205,13 +3205,24 @@ def register_api_routes(bp, ctx):
         control_service = getattr(ctx.rl_instance, "control_service", None)
         if control_service is None:
             return jsonify({"ok": False, "error": "control_service unavailable"}), 503
+        failed = []
         for mac in macs:
             dev = ctx.rl_instance.getDeviceFromAddress(str(mac))
             if dev is None:
-                continue
-            if control_service.send_device_indicate(dev, indicator_type, duration_sec):
+                error = "unknown device"
+            elif ctx.rl_instance.transport_for_device(dev.addr) is None and (
+                dev.network_id or not ctx.rl_instance.transports
+            ):
+                # Asked here, because the service sends it through the only
+                # gateway there is, also when that is another network's.
+                error = "no gateway for this device, nothing was sent"
+            elif control_service.send_device_indicate(dev, indicator_type, duration_sec):
                 count += 1
-        return jsonify({"ok": True, "count": count})
+                continue
+            else:
+                error = "the gateway did not send the message"
+            failed.append({"mac": str(mac), "error": error})
+        return jsonify({"ok": True, "count": count, "failed": failed})
 
     @bp.route("/api/fw/upload", methods=["POST"])
     def api_fw_upload():
