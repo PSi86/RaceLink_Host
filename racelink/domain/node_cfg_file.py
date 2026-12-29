@@ -30,6 +30,11 @@ def _chip_pins(cfg) -> Optional[Tuple[str, dict]]:
     return None
 
 
+def says_its_pins(cfg) -> bool:
+    """False with firmware older than 0.1.4."""
+    return _chip_pins(cfg) is not None
+
+
 def load_node_cfg(path: str) -> dict:
     """Read an uploaded ``cfg.json``. ``ValueError`` if it cannot be told which
     board it is from."""

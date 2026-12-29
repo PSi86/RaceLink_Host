@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import logging
 import time
-from typing import Any
+from typing import Any, Optional
 
-from ..domain.node_cfg_file import load_node_cfg, why_not_for_node
+from ..domain.node_cfg_file import load_node_cfg, says_its_pins, why_not_for_node
 
 # Diagnostic logger for the broad-except sweep (2026-04-27 cont.).
 # Most error paths in this module accumulate ``results["errors"]`` for
@@ -244,16 +244,23 @@ class OTAWorkflowService:
 
         return results
 
-    def _check_cfg(self, base_url: str, cfg_info: dict, rl_instance, addr) -> None:
-        """Raise if this ``cfg.json`` must not go to this node."""
+    def _why_not_this_cfg(
+        self, base_url: str, cfg_info: dict, rl_instance, addr, *, firmware_first: bool = False,
+    ) -> Optional[str]:
+        """The reason why this ``cfg.json`` must not go to this node, or ``None``.
+
+        ``firmware_first``: a node that does not say yet which pins its radio
+        uses is asked again when it has the new firmware.
+        """
         transport = rl_instance.transport_for_device(addr)
         by_radio = transport is not None and getattr(transport, "kind", "rf") != "ethernet"
-        reason = why_not_for_node(
-            load_node_cfg(cfg_info["path"]), self.ota.wled_read_cfg(base_url),
+        present = self.ota.wled_read_cfg(base_url)
+        if firmware_first and not says_its_pins(present):
+            return None
+        return why_not_for_node(
+            load_node_cfg(cfg_info["path"]), present,
             gateway_mac=str(getattr(transport, "ident_mac", "") or "") if by_radio else "",
         )
-        if reason:
-            raise RuntimeError(f"nothing was uploaded: {reason}")
 
     def run_firmware_update(
         self,
@@ -373,6 +380,157 @@ class OTAWorkflowService:
         def emit(stage: str, **extras: Any) -> None:
             task_manager.update(meta=_meta_base(stage=stage, **extras))
 
+        def open_ap(idx: int, addr) -> None:
+            """Have the node switch its access point on."""
+            # W4: wait for the device to ACK the AP-enable before
+            # starting the WiFi scan/connect — otherwise the host
+            # races into an empty scan list when LoRa latency
+            # delays the device's AP bring-up.
+            #
+            # 2026-05-19: switched from a single 8 s attempt to
+            # 1.5 s × 2 attempts (1 retry). Failed devices now
+            # surface in the UI within ~3 s instead of 8 s, and
+            # healthy devices typically ACK in < 1 s anyway. The
+            # retry helps if the first frame is lost in the radio
+            # without paying the legacy 8 s penalty.
+            ok_ap = False
+            for ap_attempt in range(1, 3):
+                emit(
+                    "RACELINK_AP_ON",
+                    index=idx, addr=addr, attempt=ap_attempt,
+                    message=(
+                        f"Enable WLED AP via RaceLink "
+                        f"(try {ap_attempt}/2)"
+                    ),
+                )
+                ok_ap = rl_instance.sendConfig(
+                    0x04, data0=1,
+                    recv3=self.ota.recv3_bytes_from_addr(str(addr)),
+                    wait_for_ack=True, timeout_s=1.5,
+                )
+                if ok_ap:
+                    break
+            if not ok_ap:
+                raise RuntimeError(
+                    f"Timeout waiting for CONFIG ACK from {addr} (AP-enable)"
+                )
+
+        def join_ap(idx: int, addr, *, avoid_bssid: str, bssid: str = "") -> tuple[dict, str, str]:
+            """Connect to the access point of the node and wait until it answers.
+
+            Returns its ``/json/info``, the SSID and the BSSID (empty if it
+            could not be read). ``bssid``: the access point if it is known,
+            otherwise it is derived from the MAC.
+            """
+            nonlocal last_connected_ssid, last_connected_bssid
+            expected_mac = self.ota.expected_mac_hex(str(addr))
+            matched_ssid, _changed = self._connect_wled_wifi(
+                task_manager,
+                wifi={**wifi, "bssid": wifi.get("bssid") or bssid},
+                host_wifi_enable=host_wifi_enable,
+                host_wifi_changed=results["hostWifi"]["enabled"] and not host_wifi_initial,
+                results=results,
+                meta=_meta_base(index=idx, addr=addr),
+                avoid_bssid=avoid_bssid,
+            )
+            # Remember which BSSID nmcli actually associated with
+            # — used as the next iteration's ``avoid_bssid``. The
+            # query is best-effort: a failure here only loses the
+            # discriminator for the multi-device fallback path,
+            # which then re-degrades to the predicted-only mode.
+            own_bssid = ""
+            try:
+                own_bssid = self.host_wifi.active_bssid(wifi["iface"]) or ""
+                last_connected_bssid = own_bssid or last_connected_bssid
+            except Exception as ex:
+                # swallow-ok: see comment above; logged once for
+                # support, no traceback (the nmcli error is the
+                # actionable signal, not the Python frames).
+                logger.debug(
+                    "active_bssid lookup failed after connect for %s: %s",
+                    addr, ex,
+                )
+            last_connected_ssid = matched_ssid or last_connected_ssid
+            logger.info("OTA %s: connected to SSID %r", addr, matched_ssid)
+            emit(
+                "WAIT_HTTP",
+                index=idx, addr=addr,
+                message=f"Waiting for WLED /json/info mac to match {expected_mac}",
+            )
+            info = self.ota.wait_for_expected_node(base_url, expected_mac, timeout_s=90.0, poll_s=1.0)
+            if not info:
+                raise RuntimeError(f"Timeout waiting for node (baseUrl={base_url}) to report expected mac {expected_mac}")
+            return info, matched_ssid, own_bssid
+
+        def leave_ap(addr) -> None:
+            """Hard-disconnect the host's WiFi from a rebooting device.
+
+            ``-w 0`` skips the 802.11 deactivation handshake (there is no peer
+            to complete it, the device is in reset) and unblocks NM's
+            scan-throttle, so the next ``connect_ap`` doesn't spend ~10 s
+            waiting for the scan cache to refresh. See neu 96.txt for the
+            specific symptom this addresses.
+            """
+            try:
+                self.host_wifi.disconnect_iface_fast(wifi["iface"])
+            except Exception as ex:
+                # swallow-ok: a performance optimisation, not load-bearing for
+                # correctness; the workflow goes on either way.
+                logger.debug(
+                    "post-upload disconnect_iface_fast failed for %s: %s",
+                    addr, ex,
+                )
+
+        def await_restart(idx: int, addr) -> tuple[bool, bool]:
+            """Wait until the node is back on the radio and in its group.
+
+            ``(it is back, giving the group back has finished)``. Needs
+            ``clear_identify`` before the restart.
+            """
+            gw = rl_instance.gateway_service
+            identify_ok = autorestore_ok = False
+            try:
+                emit(
+                    "REANNOUNCE_WAIT",
+                    index=idx, addr=addr,
+                    message=(
+                        f"Waiting for {addr} to re-register "
+                        "on RaceLink radio after reboot"
+                    ),
+                )
+                identify_ok = gw.wait_for_identify(
+                    str(addr), timeout_s=30.0
+                )
+            except Exception as ex:
+                # swallow-ok: best-effort synchronisation;
+                # on failure we fall through to the AP-
+                # Close + next iteration just like the
+                # legacy code did.
+                logger.debug(
+                    "wait_for_identify raised for %s: %s",
+                    addr, ex,
+                )
+            if identify_ok:
+                try:
+                    emit(
+                        "AUTORESTORE_WAIT",
+                        index=idx, addr=addr,
+                        message=(
+                            f"Waiting for auto-restore "
+                            f"SET_GROUP for {addr}"
+                        ),
+                    )
+                    autorestore_ok = gw.wait_for_auto_restore(
+                        str(addr), timeout_s=8.0
+                    )
+                except Exception as ex:
+                    # swallow-ok: see above.
+                    logger.debug(
+                        "wait_for_auto_restore raised for %s: %s",
+                        addr, ex,
+                    )
+            return identify_ok, autorestore_ok
+
         try:
             self._ensure_wifi_ready(
                 task_manager,
@@ -431,38 +589,7 @@ class OTAWorkflowService:
                             # without it and the next iteration may
                             # see the previous identify as fresh.
                             logger.debug("clear_identify failed for %s: %s", addr, ex)
-                    # W4: wait for the device to ACK the AP-enable before
-                    # starting the WiFi scan/connect — otherwise the host
-                    # races into an empty scan list when LoRa latency
-                    # delays the device's AP bring-up.
-                    #
-                    # 2026-05-19: switched from a single 8 s attempt to
-                    # 1.5 s × 2 attempts (1 retry). Failed devices now
-                    # surface in the UI within ~3 s instead of 8 s, and
-                    # healthy devices typically ACK in < 1 s anyway. The
-                    # retry helps if the first frame is lost in the radio
-                    # without paying the legacy 8 s penalty.
-                    ok_ap = False
-                    for ap_attempt in range(1, 3):
-                        emit(
-                            "RACELINK_AP_ON",
-                            index=idx, addr=addr, attempt=ap_attempt,
-                            message=(
-                                f"Enable WLED AP via RaceLink "
-                                f"(try {ap_attempt}/2)"
-                            ),
-                        )
-                        ok_ap = rl_instance.sendConfig(
-                            0x04, data0=1,
-                            recv3=self.ota.recv3_bytes_from_addr(addr_key),
-                            wait_for_ack=True, timeout_s=1.5,
-                        )
-                        if ok_ap:
-                            break
-                    if not ok_ap:
-                        raise RuntimeError(
-                            f"Timeout waiting for CONFIG ACK from {addr} (AP-enable)"
-                        )
+                    open_ap(idx, addr)
                     # AP is now live on the device. From here on, any
                     # failure path MUST close the AP — see the finally
                     # block below. A clean success path doesn't need
@@ -470,41 +597,9 @@ class OTAWorkflowService:
                     # firmware-upload drops the AP automatically.
                     ap_opened = True
                     logger.info("OTA %s: AP-enable ACK received, scanning for SSIDs", addr)
-                    matched_ssid, _changed = self._connect_wled_wifi(
-                        task_manager,
-                        wifi=wifi,
-                        host_wifi_enable=host_wifi_enable,
-                        host_wifi_changed=results["hostWifi"]["enabled"] and not host_wifi_initial,
-                        results=results,
-                        meta=_meta_base(index=idx, addr=addr),
-                        avoid_bssid=last_connected_bssid,
-                    )
-                    # Remember which BSSID nmcli actually associated with
-                    # — used as the next iteration's ``avoid_bssid``. The
-                    # query is best-effort: a failure here only loses the
-                    # discriminator for the multi-device fallback path,
-                    # which then re-degrades to the predicted-only mode.
-                    try:
-                        last_connected_bssid = self.host_wifi.active_bssid(wifi["iface"]) or last_connected_bssid
-                    except Exception as ex:
-                        # swallow-ok: see comment above; logged once for
-                        # support, no traceback (the nmcli error is the
-                        # actionable signal, not the Python frames).
-                        logger.debug(
-                            "active_bssid lookup failed after connect for %s: %s",
-                            addr, ex,
-                        )
-                    last_connected_ssid = matched_ssid or last_connected_ssid
-                    dev_res["ssid"] = matched_ssid
-                    logger.info("OTA %s: connected to SSID %r", addr, matched_ssid)
-                    emit(
-                        "WAIT_HTTP",
-                        index=idx, addr=addr,
-                        message=f"Waiting for WLED /json/info mac to match {expected_mac}",
-                    )
-                    info = self.ota.wait_for_expected_node(base_url, expected_mac, timeout_s=90.0, poll_s=1.0)
-                    if not info:
-                        raise RuntimeError(f"Timeout waiting for node (baseUrl={base_url}) to report expected mac {expected_mac}")
+                    # Not the AP of the device before this one, see ``connect_ap``.
+                    ap_of_another = last_connected_bssid
+                    info, dev_res["ssid"], own_bssid = join_ap(idx, addr, avoid_bssid=ap_of_another)
                     dev_res["info_before"] = {k: info.get(k) for k in ("mac", "ver", "arch", "name")}
                     logger.info(
                         "OTA %s: WLED reachable (mac=%s ver=%s name=%r)",
@@ -512,11 +607,12 @@ class OTAWorkflowService:
                     )
 
                     if cfg_info:
-                        self._check_cfg(base_url, cfg_info, rl_instance, addr)
+                        reason = self._why_not_this_cfg(
+                            base_url, cfg_info, rl_instance, addr, firmware_first=bool(fw_info))
+                        if reason:
+                            raise RuntimeError(f"nothing was uploaded: {reason}")
                     if presets_info:
                         self.ota.wled_upload_file(base_url, presets_info["path"], timeout_s=45.0, dest_name="presets.json")
-                    if cfg_info:
-                        self.ota.wled_upload_file(base_url, cfg_info["path"], timeout_s=45.0, dest_name="cfg.json")
                     if fw_info:
                         ok = False
                         last_err = None
@@ -579,7 +675,32 @@ class OTAWorkflowService:
                                     break
                                 time.sleep(2.0)
                         if not ok:
-                            raise RuntimeError(f"Firmware upload failed: {last_err}")
+                            left = "; the cfg.json was not uploaded" if cfg_info else ""
+                            raise RuntimeError(f"Firmware upload failed: {last_err}{left}")
+                    if cfg_info:
+                        # WLED restarts after the firmware and after the
+                        # cfg.json. The cfg.json is last: firmware that does
+                        # not know a setting in it can drop that setting, and
+                        # it may change the password of the access point.
+                        try:
+                            if fw_info:
+                                ap_opened = False  # gone with the restart
+                                leave_ap(addr)
+                                await_restart(idx, addr)
+                                open_ap(idx, addr)
+                                ap_opened = True
+                                join_ap(idx, addr, avoid_bssid=ap_of_another, bssid=own_bssid)
+                                reason = self._why_not_this_cfg(base_url, cfg_info, rl_instance, addr)
+                                if reason:
+                                    raise RuntimeError(reason)
+                                rl_instance.gateway_service.clear_identify(str(addr))
+                            emit("UPLOAD_CFG", index=idx, addr=addr, message="Uploading cfg.json")
+                            self.ota.wled_upload_file(
+                                base_url, cfg_info["path"], timeout_s=45.0, dest_name="cfg.json")
+                        except Exception as ex:
+                            if not fw_info:
+                                raise
+                            raise RuntimeError(f"the firmware is installed, the cfg.json is not: {ex}") from ex
                     dev_res["ok"] = True
                     device_state[addr_key] = "ok"
                     emit(
@@ -588,25 +709,7 @@ class OTAWorkflowService:
                         message=f"{addr}: update complete",
                     )
                     logger.info("OTA %s: completed successfully", addr)
-                    # Post-upload: hard-disconnect the host's WiFi from
-                    # the now-rebooting device. ``-w 0`` skips the 802.11
-                    # deactivation handshake (there is no peer to
-                    # complete it — the device is in reset) and unblocks
-                    # NM's scan-throttle so the *next* iteration's
-                    # ``connect_ap`` doesn't spend ~10 s waiting for the
-                    # scan cache to refresh. See neu 96.txt for the
-                    # specific symptom this addresses.
-                    try:
-                        self.host_wifi.disconnect_iface_fast(wifi["iface"])
-                    except Exception as ex:
-                        # swallow-ok: post-upload disconnect is a
-                        # performance optimisation, not load-bearing for
-                        # correctness; the workflow finishes the device
-                        # successfully either way.
-                        logger.debug(
-                            "post-upload disconnect_iface_fast failed for %s: %s",
-                            addr, ex,
-                        )
+                    leave_ap(addr)
                 except Exception as ex:
                     # Per-device failures are operator-actionable in the
                     # vast majority of cases (wrong password, polkit
@@ -653,83 +756,39 @@ class OTAWorkflowService:
                     # succeeded — a failed device will not reboot, so
                     # IDENTIFY_REPLY will not arrive and we'd just burn
                     # 30 s here for nothing.
-                    if dev_res.get("ok"):
-                        gw = getattr(rl_instance, "gateway_service", None)
-                        if gw is not None:
-                            identify_ok = False
-                            try:
-                                emit(
-                                    "REANNOUNCE_WAIT",
-                                    index=idx, addr=addr,
-                                    message=(
-                                        f"Waiting for {addr} to re-register "
-                                        "on RaceLink radio after reboot"
-                                    ),
-                                )
-                                identify_ok = gw.wait_for_identify(
-                                    str(addr), timeout_s=30.0
-                                )
-                            except Exception as ex:
-                                # swallow-ok: best-effort synchronisation;
-                                # on failure we fall through to the AP-
-                                # Close + next iteration just like the
-                                # legacy code did.
-                                logger.debug(
-                                    "wait_for_identify raised for %s: %s",
-                                    addr, ex,
-                                )
-                            if not identify_ok:
-                                logger.warning(
-                                    "OTA %s: no IDENTIFY_REPLY within 30s "
-                                    "after upload; auto-restore may not "
-                                    "have run for this device",
-                                    addr,
-                                )
-                                device_state[addr_key] = "reannounce_timeout"
-                                dev_res["autoRestoreOk"] = "timeout"
-                                # Snapshot the new state into the SSE
-                                # stream — without an emit() here the
-                                # last meta a client sees still carries
-                                # the "ok" state from DEVICE_DONE.
-                                emit(
-                                    "REANNOUNCE_TIMEOUT",
-                                    index=idx, addr=addr,
-                                    message=(
-                                        f"{addr} did not re-register on "
-                                        "RaceLink within 30s"
-                                    ),
-                                )
-                            else:
-                                autorestore_ok = False
-                                try:
-                                    emit(
-                                        "AUTORESTORE_WAIT",
-                                        index=idx, addr=addr,
-                                        message=(
-                                            f"Waiting for auto-restore "
-                                            f"SET_GROUP for {addr}"
-                                        ),
-                                    )
-                                    autorestore_ok = gw.wait_for_auto_restore(
-                                        str(addr), timeout_s=8.0
-                                    )
-                                except Exception as ex:
-                                    # swallow-ok: see wait_for_identify
-                                    # comment above.
-                                    logger.debug(
-                                        "wait_for_auto_restore raised for %s: %s",
-                                        addr, ex,
-                                    )
-                                if not autorestore_ok:
-                                    logger.warning(
-                                        "OTA %s: auto-restore SET_GROUP did "
-                                        "not finish within 8s; next device "
-                                        "may collide on the radio",
-                                        addr,
-                                    )
-                                    dev_res["autoRestoreOk"] = "timeout"
-                                else:
-                                    dev_res["autoRestoreOk"] = True
+                    if dev_res.get("ok") and getattr(rl_instance, "gateway_service", None) is not None:
+                        identify_ok, autorestore_ok = await_restart(idx, addr)
+                        if not identify_ok:
+                            logger.warning(
+                                "OTA %s: no IDENTIFY_REPLY within 30s "
+                                "after upload; auto-restore may not "
+                                "have run for this device",
+                                addr,
+                            )
+                            device_state[addr_key] = "reannounce_timeout"
+                            dev_res["autoRestoreOk"] = "timeout"
+                            # Snapshot the new state into the SSE
+                            # stream — without an emit() here the
+                            # last meta a client sees still carries
+                            # the "ok" state from DEVICE_DONE.
+                            emit(
+                                "REANNOUNCE_TIMEOUT",
+                                index=idx, addr=addr,
+                                message=(
+                                    f"{addr} did not re-register on "
+                                    "RaceLink within 30s"
+                                ),
+                            )
+                        elif not autorestore_ok:
+                            logger.warning(
+                                "OTA %s: auto-restore SET_GROUP did "
+                                "not finish within 8s; next device "
+                                "may collide on the radio",
+                                addr,
+                            )
+                            dev_res["autoRestoreOk"] = "timeout"
+                        else:
+                            dev_res["autoRestoreOk"] = True
                     # N1: AP-Close with ACK. 2026-05-19: scoped to the
                     # *error-after-AP-open* case only. On a clean
                     # success the WLED reboot drops the AP for us; on
