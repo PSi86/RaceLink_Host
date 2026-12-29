@@ -87,6 +87,8 @@ export interface TaskMeta {
 }
 
 export interface TaskSnapshot {
+  /** Counts up with every task since the host has started. */
+  id?: number
   name: string | null
   state: TaskState
   meta: TaskMeta
@@ -152,6 +154,9 @@ export interface Device {
   /** The node has not confirmed ``groupId`` yet and still goes by its
    *  previous number. The host sends it again when the node answers. */
   group_pending?: boolean
+  /** The number the node itself has when no group here has it. Such a node is
+   *  in no group (``groupId`` 0) and is left alone. */
+  foreign_group?: number | null
   flags: number
   configByte: number
   presetId: number
@@ -363,7 +368,31 @@ export interface GatewayResponse {
 export interface DiscoverBody {
   targetGroupId?: number | null
   newGroupName?: string | null
+  /** Who answers: 0 = devices without a group, 1..254 = that group, 255 or
+   *  'all' = every device. */
   discoveryGroup?: number | 'all' | null
+}
+
+/** One device that has answered a search. */
+export interface FoundDevice {
+  addr: string
+  name: string | null
+  network_id: string | null
+  /** The host knew the device before the search. */
+  known: boolean
+  /** The group the device has reported. */
+  reported: number
+  /** Its group in the host, before and after the search. */
+  group_before: number | null
+  group: number
+  outcome: 'unchanged' | 'joined' | 'set' | 'not_confirmed' | 'no_such_group'
+}
+
+/** ``result`` of the ``discover`` task. */
+export interface DiscoverResult {
+  found: number
+  nodes: FoundDevice[]
+  discoveryGroup: number | 'all'
 }
 
 // ---- Specials (per-capability options/functions schema) -------------

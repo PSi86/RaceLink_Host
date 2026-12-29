@@ -401,6 +401,13 @@ function onRowSelect(addr: string, ev: Event) {
           >
             not confirmed
           </span>
+          <span
+            v-else-if="row.original.foreign_group"
+            class="tag off whitespace-nowrap"
+            :title="`The device reports group ${row.original.foreign_group}, which does not exist here. It is left as it is and reacts to that number until you move it to a group, or to Unconfigured.`"
+          >
+            reports group {{ row.original.foreign_group }}
+          </span>
         </td>
         <td>
           <span class="tag" :class="row.original.flags & RL_FLAG_POWER_ON ? 'ok' : 'off'">
