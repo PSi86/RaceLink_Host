@@ -9,9 +9,8 @@ import pathlib
 import tempfile
 import unittest
 
-from gen_wled_metadata import _collect_fx, parse_fx_metadata, parse_palette_color_rule
+from gen_wled_metadata import _collect_fx, needs_matrix, parse_fx_metadata, parse_palette_color_rule
 from racelink.domain.specials import (
-    WLED_EFFECT_IDS_NOT_OFFERED,
     _normalize_select_options,
     serialize_rl_preset_editor_schema,
     wled_effect_mode_options,
@@ -142,7 +141,7 @@ class CollectEffectsTests(unittest.TestCase):
             source.mkdir()
             (source / "FX.h").write_text(fx_h, encoding="utf-8")
             (source / "FX.cpp").write_text(fx_cpp, encoding="utf-8")
-            return {idx: (label, slots) for idx, label, slots in _collect_fx(pathlib.Path(folder))}
+            return {idx: (label, slots) for idx, label, slots, _matrix in _collect_fx(pathlib.Path(folder))}
 
     def test_an_effect_with_a_comment_behind_its_number(self):
         """29 effects of WLED 16.0.1 were missing in the editor."""
@@ -164,6 +163,17 @@ class CollectEffectsTests(unittest.TestCase):
         self.assertEqual(found[76][1]["check2"]["label"], "Slow")
         self.assertTrue(found[77][1]["custom1"]["used"])
 
+    def test_the_text_wled_registers_with_the_effect(self):
+        """The list showed "Psdrip" without a single control."""
+        found = self._collect(
+            "#define FX_MODE_PSDRIP 202\n#define FX_MODE_SCAN 10\n",
+            '_data_FX_MODE_PARTICLEDRIP[] PROGMEM = "PS DripDrop@Speed,!,Splash;,!;!;1";\n'
+            '_data_FX_MODE_SCAN[] PROGMEM = "Scan@!";\n'
+            "  addEffect(FX_MODE_PSDRIP, &mode_particleDrip, _data_FX_MODE_PARTICLEDRIP);\n"
+            "  addEffect(FX_MODE_SCAN, &mode_scan, _data_FX_MODE_SCAN);\n")
+        self.assertEqual((found[202][0], found[10][0]), ("PS DripDrop", "Scan"))
+        self.assertEqual(found[202][1]["custom1"]["label"], "Splash")
+
     def test_every_effect_marked_as_synchronous_can_be_chosen(self):
         offered = {int(effect["value"]) for effect in WLED_EFFECTS}
         self.assertEqual(WLED_DETERMINISTIC_EFFECT_IDS - offered, set())
@@ -178,16 +188,25 @@ class CollectEffectsTests(unittest.TestCase):
 
 
 class MatrixEffectsTests(unittest.TestCase):
-    def test_matrix_effects_are_marked_and_keep_their_name(self):
+    def test_where_an_effect_works(self):
+        for flags, expected in {
+            "2": True, "2f": True, "2v": True, "12": False, "1": False, "01": False, "1v": False, "": False,
+        }.items():
+            self.assertIs(needs_matrix(f"Name@!,!;!;!;{flags};sx=2"), expected, flags)
+        self.assertFalse(needs_matrix("Solid"))
+        self.assertFalse(needs_matrix("Fade@!;!,!;!"))
+
+    def test_matrix_effects_are_hidden_and_keep_their_name(self):
         options = wled_effect_mode_options()
         hidden = {int(option["value"]): option["label"] for option in options if option.get("hidden")}
-        self.assertEqual(set(hidden), {114, *range(118, 128), 220})
-        self.assertEqual(set(hidden), WLED_EFFECT_IDS_NOT_OFFERED)
-        self.assertEqual(hidden[122], "Scrolling Text")
+        self.assertEqual(len(hidden), 54)
+        self.assertEqual([hidden.get(n) for n in (122, 139, 188, 198, 220)],
+                         ["Scrolling Text", "GEQ", "PS Fire", "PS GEQ 2D", "Analog Clock 2D"])
         self.assertEqual(len(options), len(WLED_EFFECTS))
 
-    def test_no_synchronous_effect_is_hidden(self):
-        self.assertFalse(WLED_EFFECT_IDS_NOT_OFFERED & WLED_DETERMINISTIC_EFFECT_IDS)
+    def test_effects_for_strip_and_matrix_are_offered(self):
+        offered = {int(option["value"]) for option in wled_effect_mode_options() if not option.get("hidden")}
+        self.assertLessEqual({43, 65, 99, 202, 216} | WLED_DETERMINISTIC_EFFECT_IDS, offered)
 
     def test_the_schema_of_the_preset_editor_carries_the_mark(self):
         options = serialize_rl_preset_editor_schema()["ui"]["mode"]["options"]
