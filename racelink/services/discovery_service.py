@@ -47,7 +47,7 @@ class DiscoveryService:
         return getattr(self.controller, "transport", None)
 
     def discover_devices(self, *, group_filter=255, target_device=None,
-                         add_to_group=-1, transport=None) -> dict:
+                         add_to_group=-1, transport=None, rounds=1) -> dict:
         """Trigger an ``OPC_DEVICES`` broadcast and collect IDENTIFY_REPLYs.
 
         Transport selection:
@@ -71,13 +71,17 @@ class DiscoveryService:
         happens after the last answer, so it does not disturb the search. With
         ``transport`` set the caller decides about that: the channel scan
         retunes the gateway right after this call.
+
+        ``rounds``: how often to ask at most. A gateway is asked again as long
+        as the round before has brought a further node, because an answer can
+        be lost when all nodes answer at once.
         """
         if transport is not None:
-            return self._discover(group_filter, target_device, add_to_group, transport)
+            return self._discover(group_filter, target_device, add_to_group, transport, rounds)
         with self.gateway_service.hold_group_restores():
-            return self._discover(group_filter, target_device, add_to_group, None)
+            return self._discover(group_filter, target_device, add_to_group, None, rounds)
 
-    def _discover(self, group_filter, target_device, add_to_group, transport) -> dict:
+    def _discover(self, group_filter, target_device, add_to_group, transport, rounds) -> dict:
         # Resolve the transports to probe (see docstring).
         if transport is not None:
             transports = [transport]
@@ -117,15 +121,15 @@ class DiscoveryService:
         answers: dict[str, int] = {}
         found = 0
         if len(transports) == 1:
-            sub = self._discover_on_transport(transports[0], group_filter, target_device)
+            sub = self._discover_on_transport(transports[0], group_filter, target_device, rounds)
             responders |= set(sub.get("responders") or ())
             answers.update(sub.get("answers") or {})
             found += int(sub.get("found") or 0)
         else:
             fanout_results = broadcast_fanout(
                 transports,
-                lambda t: self._discover_on_transport(t, group_filter, target_device),
-                timeout_s=rf_timing.COLLECT_MAX_CEILING_S + 1.0,
+                lambda t: self._discover_on_transport(t, group_filter, target_device, rounds),
+                timeout_s=rounds * rf_timing.COLLECT_MAX_CEILING_S + 1.0,
                 label="discover_devices",
             )
             for r in fanout_results:
@@ -165,13 +169,27 @@ class DiscoveryService:
             "assigned_group": assigned_group,
         }
 
-    def _discover_on_transport(self, transport, group_filter, target_device) -> dict:
+    def _discover_on_transport(self, transport, group_filter, target_device, rounds) -> dict:
+        """Ask on a single transport, up to ``rounds`` times, until no further
+        node answers."""
+        answers: dict[str, int] = {}
+        for number in range(1, rounds + 1):
+            heard = self._ask(transport, group_filter, target_device)
+            further = heard.keys() - answers.keys()
+            answers.update(heard)
+            logger.debug(
+                "search on %s, round %d: %d answered, %d of them for the first time",
+                getattr(transport, "ident_mac", "?"), number, len(heard), len(further),
+            )
+            if not further:
+                break
+        return {"found": len(answers), "responders": set(answers), "answers": answers}
+
+    def _ask(self, transport, group_filter, target_device) -> dict[str, int]:
         """Send one ``OPC_DEVICES`` on a single transport and collect the
         IDENTIFY_REPLYs that arrive through it.
 
-        Returns ``{"found": int, "responders": set[str], "answers": {mac:
-        reported group}}``. The matcher is
-        scoped to the transport's ``ident_mac`` so, under the multi-transport
+        Returns ``{mac: reported group}``. The matcher is scoped to the transport's ``ident_mac`` so, under the multi-transport
         fan-out, each transport only counts the replies that came back on its
         own radio (the per-``gateway_id`` registry bucket).
         """
@@ -225,4 +243,4 @@ class DiscoveryService:
                 mac = self.controller._to_hex_str(ev.get("sender3"))
             if mac:
                 answers[mac.upper()] = int(ev.get("groupId") or 0) & 0xFF
-        return {"found": len(replies), "responders": set(answers), "answers": answers}
+        return answers

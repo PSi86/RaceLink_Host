@@ -106,6 +106,14 @@ budget) and as the cap for the dynamic
 ``compute_collect_max_timeout`` ceiling.
 """
 
+SEARCH_MAX_ROUNDS: int = 3
+"""How often a search for devices asks at most.
+
+All nodes answer within a fraction of a second, and now and then one answer is
+lost. Nobody can know whose, so the search asks again until a round brings no
+further node.
+"""
+
 COLLECT_PER_DEVICE_S: float = 0.15
 """Per-expected-device scale factor used by
 ``GatewayService.compute_collect_max_timeout`` (seconds).

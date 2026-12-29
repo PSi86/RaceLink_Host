@@ -33,6 +33,7 @@ from racelink.services import (
     StreamService,
     SyncService,
     TrackEffectsService,
+    rf_timing,
 )
 from racelink.state import get_runtime_state_repository
 from racelink.state.migrations import migrate_state
@@ -1773,6 +1774,7 @@ class RaceLink_Host:
             group_filter=groupFilter,
             target_device=targetDevice,
             add_to_group=addToGroup,
+            rounds=rf_timing.SEARCH_MAX_ROUNDS,
         )
         found = int(result.get("found", 0) or 0)
         # Plan P2-8: `_notify` already handles the "no ui" case, so the local

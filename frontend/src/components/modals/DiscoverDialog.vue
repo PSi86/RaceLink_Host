@@ -55,7 +55,6 @@ const searchError = ref('')
 
 /** Group 0 has an entry of its own. */
 const configuredGroups = computed(() => groups.selectableGroups.filter((g) => g.id !== 0))
-const answers = computed(() => Number(gateway.task.rx_replies) || 0)
 
 // The dialog stays open while a search or an assignment runs, because the
 // result would be lost. Both are short, so there is no Cancel.
@@ -256,7 +255,7 @@ function close() {
           </select>
         </div>
 
-        <p v-if="searching" class="text-sm text-muted-foreground">Searching… {{ answers }} answered so far.</p>
+        <p v-if="searching" class="text-sm text-muted-foreground">Searching…</p>
         <p v-else-if="searchError" class="text-sm text-red-400">{{ searchError }}</p>
 
         <DialogFooter>

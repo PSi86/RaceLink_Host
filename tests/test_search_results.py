@@ -34,12 +34,12 @@ class SearchTests(StableGroupNumbers):
 
 
 class WhoAnswersTests(SearchTests):
-    def test_all_groups_is_one_message_for_every_node(self):
+    def test_all_groups_asks_every_node_with_the_same_message(self):
         self.device(NODE_1, 5)
         for everyone in ("all", 255):
             radio = self.attach({NODE_1: 5, NODE_2: 0, NODE_3: 40})
             result = self.search(discoveryGroup=everyone)
-            self.assertEqual(radio.questions(), [("devices", 255)])
+            self.assertEqual(set(radio.questions()), {("devices", 255)})
             self.assertEqual(
                 (result["found"], result["discoveryGroup"], result["summary"]), (3, "all", "3 devices answered"),
             )
@@ -50,9 +50,32 @@ class WhoAnswersTests(SearchTests):
             radio = self.attach({NODE_1: 0, NODE_2: 7})
             body = {} if asked is None else {"discoveryGroup": asked}
             result = self.search(**body)
-            self.assertEqual(radio.questions(), [("devices", sent)], asked)
+            self.assertEqual(set(radio.questions()), {("devices", sent)}, asked)
             self.assertEqual([n["addr"] for n in result["nodes"]], [NODE_2 if sent else NODE_1])
             self.host._transports.remove(radio)
+
+
+    def test_a_lost_answer_does_not_hide_a_node(self):
+        radio = self.attach({NODE_1: 0, NODE_2: 0, NODE_3: 0})
+        radio.lose_answers = 1
+        result = self.search()
+        self.assertEqual((result["found"], len(result["nodes"])), (3, 3))
+        # The second round has brought one more, the third none.
+        self.assertEqual(len(radio.questions()), 3)
+
+    def test_it_stops_when_nobody_new_answers(self):
+        radio = self.attach({NODE_1: 0, NODE_2: 7})
+        self.search()
+        self.assertEqual(len(radio.questions()), 2)
+        radio.sent.clear()
+        self.search(discoveryGroup=9)
+        self.assertEqual(len(radio.questions()), 1)
+
+    def test_a_restarted_node_gets_its_group_after_the_last_round(self):
+        self.device(NODE_1, 5)
+        radio = self.attach({NODE_1: 0, NODE_2: 0})
+        self.search()
+        self.assertEqual([m[0] for m in radio.sent], ["devices", "devices", "set_group"])
 
 
 class NothingIsMovedTests(SearchTests):
