@@ -62,12 +62,13 @@ class WireOp:
     ``tests/test_dispatch_parity.py`` for the contract.
     """
 
-    opcode: str                                   # "OPC_OFFSET"|"OPC_CONTROL"|"OPC_PRESET"|"OPC_SYNC"
+    opcode: str                                   # "OPC_OFFSET"|"OPC_CONTROL"|"OPC_PRESET"|"OPC_SYNC"|"OPC_FADE"
     target_group: int                             # 0..254 unicast filter; 255 = broadcast all groups
     payload: Dict[str, Any]                       # kwargs ready to spread into the sender
     body_bytes: int                               # length of the body on the wire (post-build)
     sender: Optional[str] = None                  # symbolic dispatch key — runner maps to a service method
     detail: Mapping[str, Any] = field(default_factory=dict)
+    packets: int = 1                              # packets of this size the sender puts on the air
 
 
 @dataclass(frozen=True)

@@ -126,6 +126,8 @@ def create_runtime(
         "status": controller.status_service,
         "stream": controller.stream_service,
         "sync": controller.sync_service,
+        "track_effects": controller.track_effects_service,
+        "fade": controller.fade_service,
     }
     if extra_services:
         services.update(extra_services)

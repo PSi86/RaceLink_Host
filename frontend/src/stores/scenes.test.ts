@@ -93,6 +93,22 @@ const SCHEMA: SceneEditorSchema = {
       ui: { duration_ms: { widget: 'slider', min: 0, max: 60000 } },
     },
     {
+      kind: 'fade',
+      label: 'Global Fade',
+      supports_target: true,
+      supports_flags_override: false,
+      vars: ['level', 'duration_ms'],
+      ui: {
+        level: { widget: 'slider', min: 0, max: 100, default: 0 },
+        duration_ms: { widget: 'slider', min: 0, max: 60000, default: 2000 },
+      },
+      target_kinds: [
+        { value: 'broadcast', label: 'All groups' },
+        { value: 'groups', label: 'Only these groups' },
+        { value: 'except', label: 'All except these groups' },
+      ],
+    },
+    {
       kind: 'offset_group',
       label: 'Offset Group',
       supports_target: false,
@@ -171,6 +187,12 @@ describe('defaultActionForKind', () => {
     const a = defaultActionForKind('sync', SCHEMA)
     expect(a.params).toBeUndefined()
     expect(a.target).toBeUndefined()
+  })
+
+  it('seeds fade with the defaults of the schema, 0 included', () => {
+    const a = defaultActionForKind('fade', SCHEMA)
+    expect(a.target).toEqual({ kind: 'broadcast' })
+    expect(a.params).toEqual({ level: 0, duration_ms: 2000 })
   })
 
   it('seeds offset_group with broadcast target + linear offset + empty children', () => {
@@ -479,5 +501,16 @@ describe('evaluateOffsetMs fixture parity vs racelink/domain/offset_formula.py',
     // Show all mismatches at once so a systemic change (e.g. clamp
     // bound flip) doesn't have to be debugged one case at a time.
     expect(mismatches).toEqual([])
+  })
+})
+
+describe('fade action round trip', () => {
+  it('keeps target, level and duration under params', () => {
+    const wire: SceneAction = {
+      kind: 'fade',
+      target: { kind: 'except', value: [2, 5] },
+      params: { level: 0, duration_ms: 1500 },
+    }
+    expect(emitAction(adoptAction(wire))).toEqual(wire)
   })
 })

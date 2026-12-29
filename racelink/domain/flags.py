@@ -1,6 +1,6 @@
 """Canonical RaceLink flag definitions.
 
-The six behaviour flags are carried at the same bit positions in both
+The seven behaviour flags are carried at the same bit positions in both
 ``OPC_PRESET`` (0x04) and ``OPC_CONTROL`` (0x08) packets. This module is
 the single source of truth for:
 
@@ -24,6 +24,14 @@ RL_FLAG_HAS_BRI = 0x04
 RL_FLAG_FORCE_TT0 = 0x08
 RL_FLAG_FORCE_REAPPLY = 0x10
 RL_FLAG_OFFSET_MODE = 0x20
+# A colour ends the dimming of a global fade, unless it carries this.
+RL_FLAG_KEEP_DIMMING = 0x40
+# STATUS_REPLY only: the node's output is dimmed by a global fade.
+RL_FLAG_DIMMED = 0x80
+
+# What is kept as the state of a device. The two bits above belong to a single
+# message and must not come back with the next one.
+RL_FLAGS_STATE_MASK = 0x3F
 
 FLAG_BITS: dict[str, int] = {
     "power_on":       RL_FLAG_POWER_ON,
@@ -32,6 +40,7 @@ FLAG_BITS: dict[str, int] = {
     "force_tt0":      RL_FLAG_FORCE_TT0,
     "force_reapply":  RL_FLAG_FORCE_REAPPLY,
     "offset_mode":    RL_FLAG_OFFSET_MODE,
+    "keep_dimming":   RL_FLAG_KEEP_DIMMING,
 }
 
 # The four user-intent flags that are persisted on an RL preset and
@@ -53,6 +62,11 @@ USER_FLAG_DEFS: tuple[dict[str, str], ...] = (
 # Derived from USER_FLAG_DEFS so the two stay in lockstep automatically.
 USER_FLAG_KEYS: tuple[str, ...] = tuple(d["key"] for d in USER_FLAG_DEFS)
 
+# A scene step has one more: whether its colour keeps the dimming of a global
+# fade. It is a plain yes or no of the step and no property of a preset, so it
+# is not part of the overrides above.
+SCENE_FLAG_KEYS: tuple[str, ...] = USER_FLAG_KEYS + ("keep_dimming",)
+
 
 def build_flags_byte(
     *,
@@ -62,12 +76,13 @@ def build_flags_byte(
     force_tt0: bool = False,
     force_reapply: bool = False,
     offset_mode: bool = False,
+    keep_dimming: bool = False,
 ) -> int:
     """Compose the 1-byte flags value used by OPC_PRESET and OPC_CONTROL.
 
     Identical for both opcodes by protocol contract — bit positions are
-    fixed in ``racelink_proto.h``. Extra bits (6, 7) are reserved and
-    left unset.
+    fixed in ``racelink_proto.h``. Bit 7 is only used by the nodes, in their
+    status reply.
     """
     out = 0
     if power_on:      out |= RL_FLAG_POWER_ON
@@ -76,6 +91,7 @@ def build_flags_byte(
     if force_tt0:     out |= RL_FLAG_FORCE_TT0
     if force_reapply: out |= RL_FLAG_FORCE_REAPPLY
     if offset_mode:   out |= RL_FLAG_OFFSET_MODE
+    if keep_dimming:  out |= RL_FLAG_KEEP_DIMMING
     return out & 0xFF
 
 
@@ -98,6 +114,10 @@ __all__ = [
     "RL_FLAG_FORCE_TT0",
     "RL_FLAG_FORCE_REAPPLY",
     "RL_FLAG_OFFSET_MODE",
+    "RL_FLAG_KEEP_DIMMING",
+    "RL_FLAG_DIMMED",
+    "RL_FLAGS_STATE_MASK",
+    "SCENE_FLAG_KEYS",
     "FLAG_BITS",
     "USER_FLAG_DEFS",
     "USER_FLAG_KEYS",

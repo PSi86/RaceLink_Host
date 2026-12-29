@@ -64,9 +64,14 @@ sys.modules.setdefault("serial", serial_stub)
 sys.modules.setdefault("serial.tools", serial_tools_stub)
 sys.modules.setdefault("serial.tools.list_ports", serial_list_ports_stub)
 
+from racelink.transport import gateway_serial
 from racelink.transport.gateway_events import (
+    EV_STATE_CHANGED,
     EV_TX_DONE,
     EV_TX_REJECTED,
+    GATEWAY_STATE_IDLE,
+    GATEWAY_STATE_RX_WINDOW,
+    GATEWAY_STATE_TX,
     LP,
     TX_REJECT_OVERSIZE,
     TX_REJECT_TXPENDING,
@@ -304,6 +309,134 @@ class N2MReplyHandlingTests(unittest.TestCase):
         threading.Thread(target=feed_outcome, daemon=True).start()
         outcome = transport._send_m2n(LP.OPC_PRESET, b"\xFF\xFF\xFF", b"\x01\x02\x03\x04")
         self.assertEqual(outcome.code, "SUCCESS")
+
+
+class _BusyGateway(_FakeSerial):
+    """Takes one message at a time, like the gateway: refuses the rest."""
+
+    def __init__(self, transport, airtime_s=0.04):
+        super().__init__()
+        self._transport = transport
+        self._airtime_s = airtime_s
+        self._busy = False
+        self.log = []
+
+    def _later(self, delay_s, type_byte, body):
+        threading.Timer(delay_s, self._report, args=(type_byte, body)).start()
+
+    def _report(self, type_byte, body):
+        # Free from the moment it says so. A clock of its own could disagree
+        # with the timer by a fraction of a millisecond.
+        if type_byte == EV_TX_DONE:
+            self._busy = False
+        self._transport._handle_frame(type_byte, body)
+
+    def write(self, data):
+        super().write(data)
+        refused = self._busy
+        self.log.append((data[3:6].hex(), "refused" if refused else "sent"))
+        if refused:
+            self._later(0.002, EV_TX_REJECTED, bytes([data[2], TX_REJECT_TXPENDING]))
+            return
+        self._busy = True
+        self._later(self._airtime_s, EV_TX_DONE, bytes([0x01]))
+
+
+class OneMessageAtATimeTests(unittest.TestCase):
+    """The gateway has one slot; a message that arrives while it sends is lost."""
+
+    MESSAGE = (LP.OPC_CONFIG, b"\x26\xCA\x24", b"\x81\x01\x00\x00\x00")
+
+    def _send_in_background(self, transport):
+        result = {}
+
+        def run():
+            result["outcome"] = transport._send_m2n(*self.MESSAGE)
+
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        return thread, result
+
+    def test_two_threads_do_not_send_into_each_other(self):
+        transport = _new_transport()
+        transport.ser = _BusyGateway(transport)
+        codes = {}
+
+        def send(name, delay_s):
+            time.sleep(delay_s)
+            codes[name] = transport._send_m2n(
+                LP.OPC_CONFIG, bytes([name] * 3), b"\x81\x01\x00\x00\x00",
+            ).code
+
+        threads = [
+            threading.Thread(target=send, args=(name, delay_s), daemon=True)
+            for name, delay_s in ((1, 0.0), (2, 0.01), (3, 0.01))
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(5)
+
+        self.assertEqual([state for _, state in transport.ser.log], ["sent"] * 3)
+        self.assertEqual(codes, {1: "SUCCESS", 2: "SUCCESS", 3: "SUCCESS"})
+
+    def test_waits_while_the_gateway_sends_by_itself(self):
+        """The gateway sends its own SYNC; the Host only sees the state."""
+        transport = _new_transport()
+        transport._handle_frame(EV_STATE_CHANGED, bytes([GATEWAY_STATE_TX]))
+        thread, result = self._send_in_background(transport)
+        time.sleep(0.08)
+        self.assertEqual(len(transport.ser.written), 0)
+
+        # The end of the gateway's own message is not the outcome of ours.
+        transport._handle_frame(EV_TX_DONE, bytes([0x01]))
+        time.sleep(0.05)
+        self.assertEqual(len(transport.ser.written), 0)
+        self.assertEqual(result, {})
+
+        transport._handle_frame(EV_STATE_CHANGED, bytes([GATEWAY_STATE_IDLE]))
+        time.sleep(0.05)
+        self.assertGreater(len(transport.ser.written), 0)
+        transport._handle_frame(EV_TX_DONE, bytes([0x01]))
+        thread.join(2)
+        self.assertEqual(result["outcome"].code, "SUCCESS")
+
+    def test_waits_for_the_last_packet_of_a_stream(self):
+        """EV_TX_DONE comes after every packet, the state only after the last."""
+        transport = _new_transport()
+        transport._handle_frame(EV_STATE_CHANGED, bytes([GATEWAY_STATE_TX]))
+        transport._handle_frame(EV_TX_DONE, bytes([0x01]))
+        thread, result = self._send_in_background(transport)
+        time.sleep(0.05)
+        self.assertEqual(len(transport.ser.written), 0)
+
+        transport._handle_frame(EV_TX_DONE, bytes([0x01]))
+        transport._handle_frame(
+            EV_STATE_CHANGED, bytes([GATEWAY_STATE_RX_WINDOW, 0xD0, 0x07]),
+        )
+        time.sleep(0.05)
+        self.assertGreater(len(transport.ser.written), 0)
+        transport._handle_frame(EV_TX_DONE, bytes([0x01]))
+        thread.join(2)
+        self.assertEqual(result["outcome"].code, "SUCCESS")
+
+    def test_a_state_that_never_ends_only_delays(self):
+        transport = _new_transport()
+        transport._handle_frame(EV_STATE_CHANGED, bytes([GATEWAY_STATE_TX]))
+        original = getattr(gateway_serial, "GATEWAY_BUSY_WAIT_S", None)
+        gateway_serial.GATEWAY_BUSY_WAIT_S = 0.05
+        self.addCleanup(setattr, gateway_serial, "GATEWAY_BUSY_WAIT_S", original)
+
+        started = time.monotonic()
+        thread, result = self._send_in_background(transport)
+        while not transport.ser.written and time.monotonic() - started < 2:
+            time.sleep(0.005)
+        waited = time.monotonic() - started
+        transport._handle_frame(EV_TX_DONE, bytes([0x01]))
+        thread.join(2)
+        self.assertEqual(result["outcome"].code, "SUCCESS")
+        self.assertGreaterEqual(waited, 0.045)
+        self.assertLess(waited, 1.0)
 
 
 if __name__ == "__main__":

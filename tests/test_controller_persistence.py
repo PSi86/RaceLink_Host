@@ -108,6 +108,35 @@ class ControllerPersistenceTests(unittest.TestCase):
         # Combined key is already current schema version -> no re-save.
         self.assertEqual(db.sets, [])
 
+    def test_lap_position_of_a_group_survives_a_restart(self):
+        db = FakeDb()
+        host = _make_host(db)
+        host.group_repository.replace_all([
+            RL_DeviceGroup("Gate A", 0, 0, lap_pct=12.5),
+            RL_DeviceGroup("Pit lights", 0, 0),
+            RL_DeviceGroup("All WLED Nodes", 1, 0),
+        ])
+        host.save_to_db({})
+
+        restarted = _make_host(FakeDb({"rl_state_v1": db.option("rl_state_v1")}))
+        restarted.load_from_db()
+        positions = {g.name: g.lap_pct for g in restarted.group_repository.list()}
+        self.assertEqual(positions, {"Gate A": 12.5, "Pit lights": None, "All WLED Nodes": None})
+
+    def test_state_of_an_older_host_loads_without_lap_positions(self):
+        db = FakeDb()
+        host = _make_host(db)
+        host.group_repository.replace_all([
+            RL_DeviceGroup("Gate A", 0, 0), RL_DeviceGroup("All WLED Nodes", 1, 0)])
+        host.save_to_db({})
+        state = json.loads(db.option("rl_state_v1"))
+        for group in state["groups"]:
+            del group["lap_pct"]
+
+        restarted = _make_host(FakeDb({"rl_state_v1": json.dumps(state)}))
+        restarted.load_from_db()
+        self.assertEqual([g.lap_pct for g in restarted.group_repository.list()], [None, None])
+
     def test_load_from_db_migrates_legacy_keys_and_saves_combined(self):
         legacy_devices = json.dumps(
             [

@@ -372,8 +372,9 @@ def validate_scene_scope_consistency(
             kind = target.get("kind")
             # Broadcast target (group 255) is always in-scope by
             # construction: at runtime the scene's explicit scope is
-            # the fan-out target. No subset check needed.
-            if kind != "broadcast":
+            # the fan-out target. No subset check needed. The same goes
+            # for "all except".
+            if kind not in ("broadcast", "except"):
                 resolved = list(_network_ids_for_target(controller, target))
                 if resolved:
                     offending = [nid for nid in resolved if nid not in scope_set]

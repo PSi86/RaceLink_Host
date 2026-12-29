@@ -10,6 +10,8 @@ import unittest
 
 from tests._flask_stub import install_flask
 from racelink.domain import RL_Device, RL_DeviceGroup, RL_Dev_Type
+from racelink.transport.gateway_events import TX_REJECT_TXPENDING
+from racelink.transport.gateway_serial import SendOutcome
 
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -120,6 +122,37 @@ class WebApiRouteTests(unittest.TestCase):
         self.assertGreaterEqual(len(groups["groups"]), 1)
         self.assertTrue(options["ok"])
         self.assertEqual(options["presets"], [{"value": "01", "label": "Red"}])
+
+    def test_lap_positions_are_set_cleared_and_listed(self):
+        request = sys.modules["flask"].request
+        post = self.bp.routes[("/api/groups/lap-positions", ("POST",))]
+        saved = []
+        self.ctx.rl_instance.save_to_db = lambda _args, scopes: saved.append(scopes)
+        self.ctx.sse.broadcast = lambda *_args: None
+
+        request.get_json = lambda silent=True: {"positions": {"0": 0, "1": 62.5}}
+        self.assertEqual(post(), {"ok": True})
+        self.assertEqual([g.lap_pct for g in self.ctx.groups()], [0.0, 62.5, None])
+        rows = {r["id"]: r["lap_pct"] for r in self._route("/api/groups")()["groups"]}
+        self.assertEqual(rows[1], 62.5)
+
+        request.get_json = lambda silent=True: {"positions": {"1": None}}
+        self.assertEqual(post(), {"ok": True})
+        self.assertEqual([g.lap_pct for g in self.ctx.groups()], [0.0, None, None])
+        self.assertEqual(len(saved), 2)
+
+    def test_invalid_lap_positions_change_nothing(self):
+        request = sys.modules["flask"].request
+        post = self.bp.routes[("/api/groups/lap-positions", ("POST",))]
+        for body in ({}, {"positions": []}, {"positions": {"0": 10, "1": 100}},
+                     {"positions": {"0": 10, "1": -1}}, {"positions": {"0": 10, "1": "x"}},
+                     {"positions": {"0": 10, "1": float("nan")}},
+                     {"positions": {"0": 10, "2": 20}},  # static group
+                     {"positions": {"0": 10, "9": 20}}):
+            request.get_json = lambda silent=True, body=body: body
+            payload, status = post()
+            self.assertEqual((payload["ok"], status), (False, 400), body)
+            self.assertEqual([g.lap_pct for g in self.ctx.groups()], [None, None, None], body)
 
     def test_groups_route_carries_caps_in_group_for_C5_filtering(self):
         """C5 contract: every row in /api/groups must include
@@ -296,11 +329,8 @@ class GroupsRenameDeleteValidationTests(unittest.TestCase):
         self.assertIn("static", payload["error"])
 
 
-class DevicesControlRoutesTests(unittest.TestCase):
-    """B2: ``api_devices_control`` previously called the renamed-away
-    ``sendGroupControl`` (always ``AttributeError`` → 500). Verify it
-    now calls ``sendGroupPreset`` and that ``changed`` reflects the
-    underlying boolean rather than blindly counting attempts."""
+class _ControlRouteCase(unittest.TestCase):
+    """Context and request helpers for the routes that send to nodes."""
 
     def _make_ctx(self, *, group_send_returns: bool = True,
                   device_send_returns: bool = True):
@@ -354,6 +384,13 @@ class DevicesControlRoutesTests(unittest.TestCase):
         handler = self.bp.routes[(path, ("POST",))]
         return handler()
 
+
+class DevicesControlRoutesTests(_ControlRouteCase):
+    """B2: ``api_devices_control`` previously called the renamed-away
+    ``sendGroupControl`` (always ``AttributeError`` → 500). Verify it
+    now calls ``sendGroupPreset`` and that ``changed`` reflects the
+    underlying boolean rather than blindly counting attempts."""
+
     def test_group_path_calls_sendGroupPreset_not_sendGroupControl(self):
         """B2 stale-rename fix: the route used to call ``sendGroupControl``
         which no longer exists, so every group-control POST returned 500.
@@ -382,6 +419,7 @@ class DevicesControlRoutesTests(unittest.TestCase):
         self.assertTrue(result["ok"])
         self.assertEqual(result["changed"], 0,
                          "transport-failure must surface as changed=0")
+        self.assertEqual(ctx.sse.master.snapshots, [], "nothing was sent")
 
     def test_device_path_propagates_failure_into_changed(self):
         """Same B2 contract on the per-device path: a False return from
@@ -407,6 +445,48 @@ class DevicesControlRoutesTests(unittest.TestCase):
         payload, status = result
         self.assertEqual(status, 400)
         self.assertIn("groupId", payload["error"])
+
+
+class ConfigRouteTests(_ControlRouteCase):
+    """``POST /api/config`` reports what became of the message.
+
+    It used to answer ``ok: true`` even when the gateway had refused it."""
+
+    def _post_config(self, outcome):
+        ctx = self._make_ctx()
+        ctx.rl_instance.sendConfig = lambda **kwargs: outcome
+        self._register(ctx)
+        self.events = []
+        ctx.sse.master.set = lambda **kwargs: self.events.append(kwargs)
+        return self._post("/api/config", {"mac": "112233445566", "option": 0x81, "data0": 1})
+
+    def test_sent_message_is_ok(self):
+        payload = self._post_config(SendOutcome.success())
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["sent"], 1)
+        self.assertEqual(self.events, [{"last_event": "CONFIG_SENT"}])
+
+    def test_refused_message_is_an_error(self):
+        payload, status = self._post_config(SendOutcome.rejected(TX_REJECT_TXPENDING))
+        self.assertEqual(status, 502)
+        self.assertFalse(payload["ok"])
+        self.assertIn("refused", payload["error"])
+        self.assertIn("txPending", payload["error"])
+        self.assertEqual(self.events, [])
+
+    def test_missing_answer_of_the_gateway_is_an_error(self):
+        payload, status = self._post_config(SendOutcome.timeout())
+        self.assertEqual(status, 502)
+        self.assertFalse(payload["ok"])
+        self.assertIn("did not confirm", payload["error"])
+        self.assertEqual(self.events, [])
+
+    def test_missing_gateway_is_an_error(self):
+        payload, status = self._post_config(None)
+        self.assertEqual(status, 502)
+        self.assertFalse(payload["ok"])
+        self.assertIn("no gateway", payload["error"])
+        self.assertEqual(self.events, [])
 
 
 class _RecordingSse:
@@ -509,7 +589,7 @@ class WebApiScenesRouteTests(unittest.TestCase):
         self.assertEqual(
             kinds,
             {"rl_preset", "rl_effect", "wled_preset", "startblock",
-             "sync", "delay", "offset_group"},
+             "sync", "delay", "offset_group", "fade"},
         )
         # ``flags`` carries ``[{key, label}]`` — same shape as
         # /api/rl-presets/schema so the per-action override block
@@ -529,6 +609,60 @@ class WebApiScenesRouteTests(unittest.TestCase):
             payload,
             "the deprecated flag_keys field was removed in §13",
         )
+
+    # ---- global fade --------------------------------------------------
+
+    def _with_groups(self, *network_ids):
+        """Groups 1, 2, ... in these networks, and the static ones around them."""
+        names = ["Unconfigured", *(f"Gate {i}" for i in range(1, len(network_ids) + 1)), "All WLED Nodes"]
+        self.ctx.rl_instance.group_repository = types.SimpleNamespace(list=lambda: [
+            types.SimpleNamespace(name=name, network_id=nid, static_group=int(name.startswith("All")))
+            for name, nid in zip(names, [None, *network_ids, None])])
+
+    @staticmethod
+    def _fade(*excepted, **scope):
+        target = {"kind": "except", "value": list(excepted)} if excepted else {"kind": "broadcast"}
+        return {"label": "X", **scope, "actions": [
+            {"kind": "fade", "target": target, "params": {"level": 0, "duration_ms": 2000}}]}
+
+    def test_fade_that_spares_everybody_is_refused_everywhere(self):
+        self._with_groups("net-a", "net-a")
+        self._set_body(self._fade(1))
+        self.assertTrue(self._route("/api/scenes", "POST")()["ok"])
+        self._set_body(self._fade(1, 2))
+        for path, method, args in (
+            ("/api/scenes", "POST", ()), ("/api/scenes/<key>", "PUT", ("x",)),
+            ("/api/scenes/estimate", "POST", ()), ("/api/scenes/<key>/run", "POST", ("x",)),
+        ):
+            with self.subTest(f"{method} {path}"):
+                payload, status = self._route(path, method)(*args)
+                self.assertEqual(status, 400)
+                self.assertIn("every group is excepted", payload["error"])
+        self.assertEqual(self.runner.scene_args, [])
+        self.assertEqual(self.ctx.services["scenes"].get("x")["actions"][0]["target"]["value"], [1])
+        self.assertEqual(len(self.ctx.services["scenes"].list()), 1)
+
+    def test_only_the_networks_of_the_scene_count(self):
+        self._with_groups("net-a", "net-b")
+        pinned = {"network_scope": {"mode": "explicit", "network_ids": ["net-a"]}}
+        self._set_body(self._fade(1, **pinned))
+        _payload, status = self._route("/api/scenes/estimate", "POST")()
+        self.assertEqual(status, 400)
+        self._set_body(self._fade(1))
+        self.assertTrue(self._route("/api/scenes/estimate", "POST")()["ok"])
+
+    def test_estimate_tells_what_happens_to_the_fades(self):
+        self._with_groups("net-a", "net-a")
+        self._set_body(self._fade())
+        notes = self._route("/api/scenes/estimate", "POST")()["notes"]
+        self.assertEqual([(n["index"], n["level"]) for n in notes], [(0, "info")])
+        self.assertIn("all groups", notes[0]["text"])
+
+    def test_schema_offers_except_only_for_fades(self):
+        payload = self._route("/api/scenes/editor-schema", "GET")()
+        self.assertEqual([k["kind"] for k in payload["kinds"] if "target_kinds" in k], ["fade"])
+        self.assertNotIn("except", [k["value"] for k in payload["target_kinds"]])
+        self.assertNotIn("fade", payload["offset_group"]["child_kinds"])
 
     # ---- list / get ---------------------------------------------------
 

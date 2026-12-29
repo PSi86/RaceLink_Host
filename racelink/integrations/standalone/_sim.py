@@ -190,6 +190,9 @@ class FakeRfTransport:
     send_get_config = _ok
     send_sync = _ok
     send_offset = _ok
+    send_seat_colors = _ok
+    send_track_fx = _ok
+    send_fade = _ok
     send_stream = _ok
     send_rf_config = _ok
     send_get_rf_config_to_node = _ok

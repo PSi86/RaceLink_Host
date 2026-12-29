@@ -625,7 +625,7 @@ class GatewayService:
                 dev.ack_clear()
 
         def _send():
-            transport.send_config(
+            return transport.send_config(
                 recv3=recv3,
                 option=int(option) & 0xFF,
                 data0=int(data0) & 0xFF,
@@ -654,8 +654,10 @@ class GatewayService:
                 return False
             ev = events[-1]
             return bool(int(ev.get("ack_status", 1)) == 0)
-        _send()
-        return True
+        # No ACK is awaited, so the outcome of the send is all the caller can
+        # learn: falsy when the gateway refused the message or did not answer.
+        outcome = _send()
+        return True if outcome is None else outcome
 
     def send_sync(self, ts24, brightness, recv3=b"\xFF\xFF\xFF", *,
                   trigger_armed: bool = False,

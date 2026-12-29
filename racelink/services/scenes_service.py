@@ -2,7 +2,7 @@
 
 A *scene* is a named, ordered sequence of up to 20 actions. Each action is a
 typed item drawn from a closed set: dispatchable items (``rl_preset``,
-``wled_preset``, ``rl_effect``, ``startblock``) plus two control-flow items
+``wled_preset``, ``rl_effect``, ``startblock``, ``fade``) plus two control-flow items
 (``sync``, ``delay``). The runner (``SceneRunnerService``) plays the list back
 in order; simultaneity is achieved by giving multiple dispatchable actions
 ``arm_on_sync`` flag overrides and inserting an explicit ``sync`` action after
@@ -23,13 +23,15 @@ import json
 import logging
 import os
 import re
+import shutil
 import threading
 import time
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional
 
 from .._user_paths import migrate_legacy_name, user_data_path
-from ..domain.flags import USER_FLAG_KEYS
+from ..domain import fade
+from ..domain.flags import SCENE_FLAG_KEYS
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +58,8 @@ KIND_DELAY = "delay"
 # scope of devices, then runs its own list of effect children inside that
 # scope. See ``_canonical_offset_group_action`` for the persisted shape.
 KIND_OFFSET_GROUP = "offset_group"
+# fade dims groups to a share of their brightness, see ``domain/fade.py``.
+KIND_FADE = "fade"
 
 ALL_KINDS = (
     KIND_RL_PRESET,
@@ -65,17 +69,20 @@ ALL_KINDS = (
     KIND_SYNC,
     KIND_DELAY,
     KIND_OFFSET_GROUP,
+    KIND_FADE,
 )
 
-# Kinds that target a single group or device.
+# Kinds that target a single group or device. A fade has target kinds of its
+# own, see ``_canonical_fade_action``.
 KINDS_WITH_TARGET = (
     KIND_RL_PRESET,
     KIND_RL_EFFECT,
     KIND_WLED_PRESET,
     KIND_STARTBLOCK,
 )
+FADE_TARGET_KINDS = ("broadcast", "groups", "except")
 
-# Kinds whose dispatch consumes a flag byte (the four user-intent flags).
+# Kinds whose dispatch consumes a flag byte (``SCENE_FLAG_KEYS``).
 # Startblock has no flag concept; sync/delay don't dispatch a packet.
 KINDS_WITH_FLAGS = (
     KIND_RL_PRESET,
@@ -159,6 +166,13 @@ def get_action_kinds_metadata() -> List[Dict[str, Any]]:
             "supports_target": True,
             "supports_flags_override": False,
             "vars": ["fn_key"],
+        },
+        {
+            "kind": KIND_FADE,
+            "label": "Global Fade",
+            "supports_target": True,
+            "supports_flags_override": False,
+            "vars": ["level", "duration_ms"],
         },
         {
             "kind": KIND_SYNC,
@@ -265,6 +279,27 @@ def _migrate_legacy_target(raw: Any) -> Any:
     return raw
 
 
+def _canonical_group_ids(value: Any) -> List[int]:
+    if not isinstance(value, list) or not value:
+        raise ValueError(
+            "target.value for groups must be a non-empty list of int group ids"
+        )
+    ids: set[int] = set()
+    for entry in value:
+        try:
+            v = int(entry)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"target.value[*] for groups must be int: {entry!r}"
+            ) from exc
+        if v < 0 or v > GROUP_ID_MAX:
+            raise ValueError(f"group id {v} out of range [0..{GROUP_ID_MAX}]")
+        if v in ids:
+            raise ValueError(f"target.value duplicate group id {v}")
+        ids.add(v)
+    return sorted(ids)
+
+
 def _canonical_target(raw: Any) -> Dict[str, Any]:
     """Validate an action target in the unified canonical shape.
 
@@ -290,28 +325,7 @@ def _canonical_target(raw: Any) -> Dict[str, Any]:
     if kind == "broadcast":
         return {"kind": "broadcast"}
     if kind == "groups":
-        value = raw.get("value")
-        if not isinstance(value, list) or not value:
-            raise ValueError(
-                "target.value for groups must be a non-empty list of int group ids"
-            )
-        seen: set[int] = set()
-        ids: List[int] = []
-        for entry in value:
-            try:
-                v = int(entry)
-            except (TypeError, ValueError) as exc:
-                raise ValueError(
-                    f"target.value[*] for groups must be int: {entry!r}"
-                ) from exc
-            if v < 0 or v > GROUP_ID_MAX:
-                raise ValueError(f"group id {v} out of range [0..{GROUP_ID_MAX}]")
-            if v in seen:
-                raise ValueError(f"target.value duplicate group id {v}")
-            seen.add(v)
-            ids.append(v)
-        ids.sort()
-        return {"kind": "groups", "value": ids}
+        return {"kind": "groups", "value": _canonical_group_ids(raw.get("value"))}
     if kind == "device":
         value = raw.get("value")
         if not isinstance(value, str):
@@ -721,10 +735,54 @@ def _canonical_flags_override(raw: Any) -> Dict[str, bool]:
     if not isinstance(raw, dict):
         raise ValueError("flags_override must be a dict or absent")
     out: Dict[str, bool] = {}
-    for key in USER_FLAG_KEYS:
+    for key in SCENE_FLAG_KEYS:
         if key in raw:
             out[key] = bool(raw[key])
+    if not out.get("keep_dimming"):
+        out.pop("keep_dimming", None)  # off is the only other state, not an override
     return out
+
+
+def _canonical_fade_action(raw: Dict[str, Any]) -> Dict[str, Any]:
+    """Validate a ``fade`` action.
+
+    Persisted shape::
+
+        {
+          "kind": "fade",
+          "target": {"kind": "broadcast"}
+                    | {"kind": "groups", "value": [<int>, ...]}   # only these
+                    | {"kind": "except", "value": [<int>, ...]},  # all but these
+          "params": {"level": 0..100, "duration_ms": 0..60000}
+        }
+
+    ``level`` is in percent of the brightness each node is set to.
+    """
+    for stray in ("flags_override", "duration_ms"):
+        if stray in raw:
+            raise ValueError(f"fade action must not carry '{stray}'")
+    target = raw.get("target")
+    kind = target.get("kind") if isinstance(target, dict) else None
+    if kind not in FADE_TARGET_KINDS:
+        raise ValueError(f"a fade goes to groups: target kind {kind!r} not in {FADE_TARGET_KINDS}")
+    canonical: Dict[str, Any] = {"kind": kind}
+    if kind != "broadcast":
+        if not target.get("value"):
+            raise ValueError("Global Fade: choose at least one group")
+        canonical["value"] = _canonical_group_ids(target["value"])
+
+    params = raw.get("params")
+    if not isinstance(params, dict):
+        raise ValueError("fade action requires 'params'")
+    return {
+        "kind": KIND_FADE,
+        "target": canonical,
+        "params": {
+            "level": _validate_int("fade level", params.get("level"), 0, fade.LEVEL_PCT_MAX),
+            "duration_ms": _validate_int(
+                "fade duration_ms", params.get("duration_ms"), 0, fade.DURATION_MS_MAX),
+        },
+    }
 
 
 def _canonical_action(raw: Any) -> Dict[str, Any]:
@@ -770,6 +828,9 @@ def _canonical_action(raw: Any) -> Dict[str, Any]:
             if stray in raw:
                 raise ValueError(f"delay action must not carry '{stray}'")
         return {"kind": KIND_DELAY, "duration_ms": dur}
+
+    if kind == KIND_FADE:
+        return _canonical_fade_action(raw)
 
     if kind == KIND_SYNC:
         for stray in ("target", "params", "flags_override", "duration_ms"):
@@ -1101,8 +1162,36 @@ class SceneService:
             self._next_id = (max(used_ids) + 1) if used_ids else 0
         return out
 
+    def _keep_copy_without_fades(self, scenes: List[dict]) -> None:
+        """Copy the scene file before the first fade is saved into it.
+
+        A host that does not know a step empties the whole scene when it loads
+        it, and writes that to the file with the next change to any scene. With
+        the copy, going back to an older version loses nothing but the fades.
+        """
+        def _has_fade(items: Any) -> bool:
+            return any(action.get("kind") == KIND_FADE
+                       for scene in items for action in scene.get("actions") or ())
+
+        if not _has_fade(scenes) or not os.path.isfile(self._path):
+            return
+        try:
+            with open(self._path, "r", encoding="utf-8") as fh:
+                if _has_fade(json.load(fh)["scenes"]):
+                    return
+            shutil.copyfile(self._path, self.copy_without_fades_path)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            # swallow-ok: an unreadable file has nothing worth keeping, and a
+            # copy that fails must not keep the operator from saving.
+            logger.warning("scenes: could not copy %s before the first fade", self._path, exc_info=True)
+
+    @property
+    def copy_without_fades_path(self) -> str:
+        return os.path.splitext(self._path)[0] + ".before-fade.json"
+
     def _write_atomic(self, scenes: List[dict]) -> None:
         self._ensure_dir()
+        self._keep_copy_without_fades(scenes)
         next_id = self._next_id if self._next_id is not None else (
             (max((int(s["id"]) for s in scenes if "id" in s), default=-1) + 1)
         )
@@ -1473,13 +1562,13 @@ def _shift_target_groups_list(
     target: Dict[str, Any], deleted_gid: int,
 ) -> tuple[Dict[str, Any], bool]:
     """Apply :func:`_shift_group_value` to every id in a
-    ``target.kind == "groups"`` list, deduping any collapses to 0.
+    ``"groups"`` or ``"except"`` target, deduping any collapses to 0.
 
     Returns ``(new_target, changed)`` where ``changed`` is False when
     nothing moved (caller can short-circuit). The returned target is a
     fresh dict only when changed.
     """
-    if target.get("kind") != "groups":
+    if target.get("kind") not in ("groups", "except"):
         return target, False
     raw_value = target.get("value")
     if not isinstance(raw_value, list):
@@ -1506,7 +1595,7 @@ def _renumber_action(
     :func:`_renumber_actions_for_deleted_group` for the contract.
 
     Touches every group reference in the unified target shape:
-      * top-level ``target`` with ``kind == "groups"``;
+      * top-level ``target`` with ``kind == "groups"`` (or ``"except"``, fade);
       * offset_group container ``target`` with ``kind == "groups"``;
       * offset_group child ``target.kind == "groups"`` (recursed via
         :func:`_renumber_actions_for_deleted_group`);
@@ -1606,13 +1695,13 @@ def _map_target_groups_list(
     target: Dict[str, Any], mapping: Dict[int, int],
 ) -> tuple[Dict[str, Any], bool]:
     """Apply :func:`_map_group_value` to every id in a
-    ``target.kind == "groups"`` list. Dedupes (a mapping may collide
+    ``"groups"`` or ``"except"`` target. Dedupes (a mapping may collide
     two old ids onto the same new id; the dedup keeps the list valid).
 
     Returns ``(new_target, changed)``; the target is a fresh dict only
     when ``changed`` is True.
     """
-    if target.get("kind") != "groups":
+    if target.get("kind") not in ("groups", "except"):
         return target, False
     raw_value = target.get("value")
     if not isinstance(raw_value, list):

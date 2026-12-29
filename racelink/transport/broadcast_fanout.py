@@ -10,12 +10,10 @@ LoRa airtime, NOT by N × airtime).
 
 Rationale for threads over a dispatch/await split
 -------------------------------------------------
-The transport's ``_send_m2n`` holds ``_tx_lock`` across the USB write
-AND the wait on ``EV_TX_DONE`` — the same lock the RX reader thread
-acquires briefly to populate ``_pending_send_outcome``. Splitting
-``_send_m2n`` into separate dispatch + await calls would release the
-lock between phases and open a race window in which a second caller
-could clobber the outcome slot.
+The transport's ``_send_m2n`` holds ``_send_lock`` across the USB write
+AND the wait on ``EV_TX_DONE``. Splitting ``_send_m2n`` into separate
+dispatch + await calls would release the lock between phases and open a
+race window in which a second caller could clobber the outcome slot.
 
 Worker threads sidestep this cleanly: each thread runs the existing
 ``_send_m2n`` end-to-end, locking discipline unchanged. Across N
@@ -112,7 +110,7 @@ def broadcast_fanout(
     Threading guarantees:
         * Workers run on daemon threads, so a hung send never blocks
           process shutdown.
-        * Each worker holds its own transport's ``_tx_lock`` (via the
+        * Each worker holds its own transport's ``_send_lock`` (via the
           existing ``_send_m2n`` discipline). Two workers on the SAME
           transport would serialise on that lock — by construction we
           never schedule two workers on one transport here, since the

@@ -21,6 +21,7 @@ from racelink.services import (
     ConfigService,
     ControlService,
     DiscoveryService,
+    FadeService,
     GatewayService,
     GroupRestoreService,
     OnboardingService,
@@ -28,6 +29,7 @@ from racelink.services import (
     StatusService,
     StreamService,
     SyncService,
+    TrackEffectsService,
 )
 from racelink.state import get_runtime_state_repository
 from racelink.state.migrations import migrate_state
@@ -225,6 +227,8 @@ class RaceLink_Host:
         self.stream_service = StreamService(self, self.gateway_service)
         self.startblock_service = StartblockService(self, self.stream_service)
         self.sync_service = SyncService(self, self.gateway_service)
+        self.track_effects_service = TrackEffectsService(self)
+        self.fade_service = FadeService(self)
         self.onboarding_service = OnboardingService(self)
         self.group_restore_service = GroupRestoreService(
             self, self.discovery_service, self.gateway_service,
@@ -772,6 +776,9 @@ class RaceLink_Host:
             net_id = group.get("network_id")
             if net_id:
                 grp.network_id = str(net_id)
+            lap_pct = group.get("lap_pct")
+            if isinstance(lap_pct, (int, float)) and 0 <= lap_pct < 100:
+                grp.lap_pct = float(lap_pct)
             loaded_groups.append(grp)
 
         loaded_groups = [

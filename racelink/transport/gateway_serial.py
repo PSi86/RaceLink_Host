@@ -21,6 +21,7 @@ from .gateway_events import (
     EV_TX_REJECTED,
     GATEWAY_STATE_NAME,
     GATEWAY_STATE_RX_WINDOW,
+    GATEWAY_STATE_TX,
     GATEWAY_STATE_UNKNOWN,
     GW_CMD_GET_RF_CONFIG,
     GW_CMD_SET_RF_CONFIG,
@@ -45,6 +46,9 @@ from ..protocol.packets import (
     build_get_devices_body,
     build_get_rf_config_body,
     build_indicate_body,
+    build_seat_colors_body,
+    build_track_fx_body,
+    build_fade_body,
     build_offset_body,
     build_preset_body,
     build_rf_config_body,
@@ -70,6 +74,11 @@ _WRITE_TIMEOUT_S = 2.0
 # normal LBT variance. (Pre-Batch-B this was a body-length-scaled barrier;
 # the v4 redesign collapsed it because the gateway now NACKs on rejection.)
 SEND_OUTCOME_TIMEOUT_S = 2.0
+
+# How long a send waits for the gateway to leave the TX state before it writes
+# anyway. Normally a few milliseconds; the limit only matters when the end of a
+# transmission was never reported. The next transmission corrects the state.
+GATEWAY_BUSY_WAIT_S = 2.0
 
 
 @dataclasses.dataclass(frozen=True)
@@ -156,25 +165,26 @@ class GatewaySerialTransport:
         self._listeners = []
         self._tx_listeners = []
         # ----- Synchronous TX outcome (Batch B, 2026-04-28) -----------------
-        # ``_tx_lock`` serializes concurrent ``_send_m2n`` callers so the USB
-        # byte stream can never interleave frames AND so only one outcome can
-        # ever be in flight at a time (the gateway's ``txPending`` semantic).
-        # Without the lock two threads could write back-to-back, both register
-        # outcome slots, and the gateway's first NACK / TX_DONE would land in
-        # the wrong slot.
+        # Two locks, because one cannot do both jobs:
         #
-        # The lock is paired with a Condition variable: the sender writes
-        # the frame under the lock, then ``cv.wait_for(...)`` releases the
-        # lock for the duration of the outcome wait so the RX reader can
-        # briefly acquire it to populate the slot. Without the Condition
-        # the sender's hold on the lock would deadlock against the RX
-        # reader's slot-write.
+        # ``_send_lock`` is held by ``_send_m2n`` from before the write until
+        # the outcome is there. It keeps a second thread from sending while the
+        # gateway is busy (its ``txPending`` semantic: one slot, a message that
+        # arrives meanwhile is refused and lost) and from taking over the
+        # outcome slot of the first.
+        #
+        # ``_tx_lock`` guards the USB write, the outcome slot and the state the
+        # senders wait for. It is paired with a Condition variable:
+        # ``cv.wait_for(...)`` releases it while waiting, so that the RX reader
+        # can fill the slot. For the same reason it does not keep other senders
+        # out. The RX reader never takes ``_send_lock``.
         #
         # ``_pending_send_outcome`` is the slot itself: a single-element
         # list holding ``SendOutcome | None``. ``None`` means no send is
         # in flight; the RX reader drops orphan outcome events that don't
         # match a pending wait (e.g. EV_TX_DONE from gateway-internal
         # auto-sync TXs).
+        self._send_lock = threading.Lock()
         self._tx_lock = threading.Lock()
         self._tx_outcome_cv = threading.Condition(self._tx_lock)
         self._pending_send_outcome: list | None = None
@@ -594,8 +604,9 @@ class GatewaySerialTransport:
         ``SEND_OUTCOME_TIMEOUT_S`` — likely a gateway stall), or
         ``USB_ERROR`` (the OS write itself failed).
 
-        Pipelining is intentionally not supported: ``_tx_lock`` enforces a
-        single in-flight send. For N back-to-back sends the wall-clock cost
+        Pipelining is intentionally not supported: ``_send_lock`` enforces a
+        single in-flight send, and the send waits while the gateway reports TX,
+        which covers its own SYNC and the later packets of a stream. For N back-to-back sends the wall-clock cost
         is ``N × per-send RTT`` (~300-500 ms at SF7, more at higher SFs).
         Scenes typically have 1-10 actions; the trade buys a clean outcome
         contract without operator-noticeable latency.
@@ -611,7 +622,17 @@ class GatewaySerialTransport:
         tx_event: dict | None = None
         disconnect_msg: str | None = None
 
-        with self._tx_outcome_cv:
+        with self._send_lock, self._tx_outcome_cv:
+            if not self._tx_outcome_cv.wait_for(
+                lambda: self._gateway_state_byte != GATEWAY_STATE_TX,
+                timeout=GATEWAY_BUSY_WAIT_S,
+            ):
+                logger.warning(
+                    "%s gateway still reports TX after %.0f ms, sending anyway "
+                    "(type=0x%02X)",
+                    self._log_label(), GATEWAY_BUSY_WAIT_S * 1000, type_full,
+                )
+
             # Register the outcome slot before writing so the RX reader
             # (which acquires _tx_lock briefly when an outcome event lands)
             # never sees a write-but-no-slot window.
@@ -829,6 +850,25 @@ class GatewaySerialTransport:
         """
         body = build_offset_body(group_id=group_id, mode=mode, **mode_params)
         return self._send_m2n(LP.make_type(LP.DIR_M2N, LP.OPC_OFFSET), recv3, body)
+
+    def send_seat_colors(self, *, table: int, first: int, colors) -> SendOutcome:
+        """Broadcast part of the pilots' colour table (OPC_SEAT_COLORS)."""
+        body = build_seat_colors_body(table=table, first=first, colors=colors)
+        return self._send_m2n(LP.make_type(LP.DIR_M2N, LP.OPC_SEAT_COLORS), b"\xFF\xFF\xFF", body)
+
+    def send_track_fx(self, *, seat: int, table: int, tag: int, from_group: int, to_group: int,
+                      style: int, level: int, duration_ms: int) -> SendOutcome:
+        """Broadcast a soft overlay in a pilot's colour on a range of groups (OPC_TRACK_FX)."""
+        body = build_track_fx_body(seat=seat, table=table, tag=tag, from_group=from_group,
+                                   to_group=to_group, style=style, level=level,
+                                   duration_ms=duration_ms)
+        return self._send_m2n(LP.make_type(LP.DIR_M2N, LP.OPC_TRACK_FX), b"\xFF\xFF\xFF", body)
+
+    def send_fade(self, *, only: bool, groups, fade_id: int, level: int, duration_ms: int) -> SendOutcome:
+        """Broadcast a global fade for some or for all except some groups (OPC_FADE)."""
+        body = build_fade_body(only=only, groups=groups, fade_id=fade_id, level=level,
+                               duration_ms=duration_ms)
+        return self._send_m2n(LP.make_type(LP.DIR_M2N, LP.OPC_FADE), b"\xFF\xFF\xFF", body)
 
     def send_stream(self, recv3: bytes, payload: bytes) -> SendOutcome:
         """Send one logical stream payload to the gateway.
@@ -1073,8 +1113,10 @@ class GatewaySerialTransport:
         *only* writers of ``_gateway_state_byte`` per Batch B's "no derived
         state machine" rule.
         """
-        self._gateway_state_byte = int(state_byte) & 0xFF
-        self._gateway_state_metadata_ms = int(metadata_ms) & 0xFFFF
+        with self._tx_outcome_cv:
+            self._gateway_state_byte = int(state_byte) & 0xFF
+            self._gateway_state_metadata_ms = int(metadata_ms) & 0xFFFF
+            self._tx_outcome_cv.notify_all()  # a send may be waiting for it
 
     @staticmethod
     def _parse_state_event_body(data: bytes) -> tuple[int, int]:

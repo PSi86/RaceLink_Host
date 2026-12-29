@@ -35,6 +35,9 @@ const props = defineProps<{
    * groups to those whose ``network_id`` is in the scope. ``null`` /
    * ``undefined`` (auto mode) → no extra filter. */
   scopeNetworkIds?: string[] | null
+  /** Groups of several networks may be picked together (global fade: every
+   *  gateway gets a message with its own groups). */
+  anyNetwork?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -138,6 +141,7 @@ const anchorNetworkId = computed<string | null>(() => {
 })
 
 function isCrossNetwork(id: number): boolean {
+  if (props.anyNetwork) return false
   const anchor = anchorNetworkId.value
   if (!anchor) return false
   const nid = groupNetworkOf(id)
@@ -200,7 +204,10 @@ function confirm() {
     <DialogContent class="w-[min(560px,96vw)]">
       <DialogHeader>
         <DialogTitle>Select target groups</DialogTitle>
-        <DialogDescription>
+        <DialogDescription v-if="anyNetwork">
+          All selected groups are named in one message per network.
+        </DialogDescription>
+        <DialogDescription v-else>
           The action fans out one packet per selected group when more than one is picked.
         </DialogDescription>
       </DialogHeader>

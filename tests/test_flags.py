@@ -33,18 +33,21 @@ class FlagConstantsTests(unittest.TestCase):
         self.assertEqual(RL_FLAG_FORCE_REAPPLY, 0x10)
         self.assertEqual(RL_FLAG_OFFSET_MODE, 0x20)
 
-    def test_flag_bits_map_covers_all_six(self):
+    def test_flag_bits_map_covers_all_seven(self):
         self.assertEqual(set(FLAG_BITS.keys()), {
             "power_on", "arm_on_sync", "has_bri",
-            "force_tt0", "force_reapply", "offset_mode",
+            "force_tt0", "force_reapply", "offset_mode", "keep_dimming",
         })
         self.assertEqual(FLAG_BITS["offset_mode"], 0x20)
+        self.assertEqual(FLAG_BITS["keep_dimming"], 0x40)
 
     def test_user_flag_keys_excludes_derived_flags(self):
         # POWER_ON / HAS_BRI are derived from brightness at emit-time and
         # must not be persistable on an RL preset.
         self.assertNotIn("power_on", USER_FLAG_KEYS)
         self.assertNotIn("has_bri", USER_FLAG_KEYS)
+        # Belongs to the scene step, see SCENE_FLAG_KEYS.
+        self.assertNotIn("keep_dimming", USER_FLAG_KEYS)
         self.assertEqual(set(USER_FLAG_KEYS), {
             "arm_on_sync", "force_tt0", "force_reapply", "offset_mode",
         })

@@ -10,6 +10,7 @@ import { ChevronDown, ChevronUp, Copy, GripVertical, X } from 'lucide-vue-next'
 import { Button } from '@/components/ui/button'
 import SceneActionBody from './SceneActionBody.vue'
 import SceneFlagsOverride from './SceneFlagsOverride.vue'
+import SceneKeepDimming from './SceneKeepDimming.vue'
 import SceneTargetPicker from './SceneTargetPicker.vue'
 import ActionInsertZone from './ActionInsertZone.vue'
 import { useScenesStore } from '@/stores/scenes'
@@ -85,6 +86,7 @@ const moveDownDisabled = computed(() => props.index >= props.total - 1)
           <span class="text-[10px] uppercase tracking-wider text-muted-foreground">Target</span>
           <SceneTargetPicker :model-value="action.target" @update:model-value="setTarget" />
         </div>
+        <SceneKeepDimming v-if="meta?.supports_flags_override" :action="action" />
         <SceneFlagsOverride v-if="meta?.supports_flags_override" :action="action" />
       </div>
 

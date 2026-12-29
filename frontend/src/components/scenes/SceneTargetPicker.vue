@@ -4,6 +4,7 @@
 //   * broadcast — every device (wire: recv3=FFFFFF, groupId=255)
 //   * groups    — one or more groups (multi-group dialog opens here)
 //   * device    — single MAC, picked from the devices store
+//   * except    — all groups but these (global fade only)
 //
 // Emits the canonical SceneTarget shape consumed by the scenes_service
 // validator. Multi-group is preserved on read-back (the picker shows
@@ -36,6 +37,11 @@ const props = defineProps<{
    * this list. ``null`` / ``undefined`` (auto mode) → no extra
    * filter, status-quo behaviour. */
   scopeNetworkIds?: string[] | null
+  /** Kinds of this action if they are its own (global fade). Its groups
+   *  may then be in several networks, and an empty list stays empty
+   *  instead of turning into a broadcast: "only these" with no group
+   *  must not become "all". The server refuses to save it. */
+  kinds?: SceneTargetKindOption[]
 }>()
 
 const emit = defineEmits<{ (e: 'update:modelValue', v: SceneTarget): void }>()
@@ -46,7 +52,7 @@ const scenes = useScenesStore()
 
 const target = computed<SceneTarget>(() => {
   const v = props.modelValue
-  if (v && (v.kind === 'broadcast' || v.kind === 'groups' || v.kind === 'device')) return v
+  if (v && allowedKinds.value.some((k) => k.value === v.kind)) return v
   return { kind: 'broadcast' }
 })
 
@@ -60,6 +66,7 @@ const FALLBACK_TARGET_KINDS: SceneTargetKindOption[] = [
 ]
 
 const allowedKinds = computed<SceneTargetKindOption[]>(() => {
+  if (props.kinds) return props.kinds
   const fromSchema = props.containerScope
     ? scenes.schema?.container_target_kinds
     : scenes.schema?.target_kinds
@@ -105,16 +112,16 @@ const deviceOptions = computed(() => {
   }))
 })
 
-const groupValue = computed<number | null>(() => {
+const currentGroupIds = computed<number[]>(() => {
   const t = target.value
-  if (t.kind !== 'groups') return null
-  return Array.isArray(t.value) && t.value.length > 0 ? Number(t.value[0]) : null
+  return (t.kind === 'groups' || t.kind === 'except') && Array.isArray(t.value)
+    ? t.value.map((v) => Number(v))
+    : []
 })
 
-const groupExtraCount = computed(() => {
-  const t = target.value
-  return t.kind === 'groups' && Array.isArray(t.value) ? Math.max(0, t.value.length - 1) : 0
-})
+const groupValue = computed<number | null>(() => currentGroupIds.value[0] ?? null)
+
+const groupExtraCount = computed(() => Math.max(0, currentGroupIds.value.length - 1))
 
 const deviceValue = computed<string>(() => {
   const t = target.value
@@ -126,10 +133,12 @@ function setKind(kind: SceneTargetKind) {
     emit('update:modelValue', { kind: 'broadcast' })
     return
   }
-  if (kind === 'groups') {
+  if (kind === 'groups' || kind === 'except') {
     const fallback = groupOptions.value[0]?.value
     const next: number[] = fallback !== undefined ? [Number(fallback)] : []
-    emit('update:modelValue', { kind: 'groups', value: next })
+    // "Only these" and "all except these" are opposites. A list carried
+    // over from one to the other would hit exactly the wrong groups.
+    emit('update:modelValue', { kind, value: props.kinds ? [] : next })
     return
   }
   const fallbackDev = deviceOptions.value[0]?.value
@@ -145,9 +154,8 @@ function setGroupSingle(value: number | string) {
   // Preserve any extra groups the saved scene had — the user is only
   // editing the first id via this picker; the multi-group dialog
   // (Slice 10c) lets them edit the rest.
-  const t = target.value
-  const tail = t.kind === 'groups' && Array.isArray(t.value) ? t.value.slice(1) : []
-  emit('update:modelValue', { kind: 'groups', value: [id, ...tail] })
+  const tail = currentGroupIds.value.slice(1).filter((gid) => gid !== id)
+  emit('update:modelValue', { kind: listKind.value, value: [id, ...tail] })
 }
 
 function setDevice(value: number | string) {
@@ -157,20 +165,17 @@ function setDevice(value: number | string) {
 // ---- multi-group picker ------------------------------------------
 const multiOpen = ref(false)
 
-const currentGroupIds = computed<number[]>(() => {
-  const t = target.value
-  return t.kind === 'groups' && Array.isArray(t.value) ? t.value.map((v) => Number(v)) : []
-})
+const listKind = computed(() => (target.value.kind === 'except' ? 'except' : 'groups'))
 
 function setGroupList(ids: number[]) {
-  if (ids.length === 0) {
+  if (ids.length === 0 && !props.kinds) {
     // Empty list isn't a valid groups target — degrade to broadcast
     // rather than emit an invalid shape the canonical validator
     // would reject at save time.
     emit('update:modelValue', { kind: 'broadcast' })
     return
   }
-  emit('update:modelValue', { kind: 'groups', value: ids })
+  emit('update:modelValue', { kind: listKind.value, value: ids })
 }
 </script>
 
@@ -192,11 +197,14 @@ function setGroupList(ids: number[]) {
       </label>
     </div>
 
-    <div v-if="target.kind === 'groups'" class="flex flex-wrap items-center gap-2">
+    <div
+      v-if="target.kind === 'groups' || target.kind === 'except'"
+      class="flex flex-wrap items-center gap-2"
+    >
       <RlSelectInput
         :model-value="groupValue ?? ''"
         :options="groupOptions"
-        :placeholder="'No groups available'"
+        :placeholder="groupOptions.length > 0 ? 'Choose a group…' : 'No groups available'"
         @update:model-value="setGroupSingle"
       />
       <span v-if="groupExtraCount > 0" class="text-xs text-muted-foreground">
@@ -220,6 +228,7 @@ function setGroupList(ids: number[]) {
       v-model:open="multiOpen"
       :model-value="currentGroupIds"
       :scope-network-ids="scopeNetworkIds"
+      :any-network="Boolean(kinds)"
       @update:model-value="setGroupList"
     />
   </div>

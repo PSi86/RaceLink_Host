@@ -25,12 +25,15 @@ Each action's ``target`` follows the canonical shape produced by
 
     {"kind": "broadcast"}                 # group 255 (all groups)
     {"kind": "groups", "value": [1,2,3]}  # specific group ids
+    {"kind": "except", "value": [1,2,3]}  # all groups but these
     {"kind": "device", "value": "MAC"}    # specific device mac
 
 Resolution rules
 ----------------
 * "broadcast": every network in the host's network repository. The
   group-255 wire broadcast is by design fleet-wide.
+* "except" (fade steps only): like "broadcast". Which groups stay out of
+  it does not change the networks it is for.
 * "groups": each group_id resolves via the group repository to a
   ``network_id``; unknown group ids and groups without
   ``network_id`` are silently skipped (a stale group reference must
@@ -153,7 +156,8 @@ def _network_ids_for_target(
     if not isinstance(target, Mapping):
         return ()
     kind = target.get("kind")
-    if kind == "broadcast":
+    if kind in ("broadcast", "except"):
+        # "All except" is a broadcast that some groups ignore.
         if parent_scope is not None:
             return tuple(str(n) for n in parent_scope)
         return _all_known_network_ids(controller)

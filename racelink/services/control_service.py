@@ -20,6 +20,7 @@ import logging
 from typing import Optional
 
 from ..domain import USER_FLAG_KEYS, build_flags_byte
+from ..domain.flags import RL_FLAG_KEEP_DIMMING, RL_FLAGS_STATE_MASK
 from ..transport import mac_last3_from_hex
 from ..transport.broadcast_fanout import (
     broadcast_fanout,
@@ -128,6 +129,63 @@ class ControlService:
         return routed
 
     @staticmethod
+    def _was_sent(outcome, context: str) -> bool:
+        """True if the gateway has sent the message; otherwise log the reason.
+
+        The messages of this service have no ACK, so the outcome of the send
+        (:class:`SendOutcome`) is all the Host learns about them. ``None``
+        means "no opinion", as in :func:`broadcast_fanout`.
+        """
+        if outcome is None or outcome:
+            return True
+        logger.warning(
+            "%s: message not sent (%s)", context,
+            getattr(outcome, "reason_name", "") or getattr(outcome, "code", "unknown"),
+        )
+        return False
+
+    def _send_to_group(self, group_id: int, send, *, target: Optional[BroadcastTarget],
+                       context: str):
+        """Run ``send(transport)`` on every gateway a group message goes to.
+
+        Without ``target`` that is the gateway of the group's network, with
+        ``target`` those of all listed networks, in parallel.
+
+        Returns ``(ok, reached)``. ``ok`` is True only if every one of them
+        has sent the message. ``reached(device)`` tells whether the gateway of
+        a device's network has, so that only those devices are shown with the
+        new state.
+        """
+        if target is None:
+            transport = self._transport_for_group_send(group_id, context)
+            ok = transport is not None and self._was_sent(send(transport), context)
+            return ok, lambda _device: ok
+
+        transports = resolve_broadcast_transports(
+            self.controller, target, label=context, fallback_transport=self.transport,
+        )
+        results = broadcast_fanout(transports, send, label=context)
+        for result in results:
+            self._was_sent(result.outcome, context)
+        missed = [result.transport for result in results if not result.ok]
+        if not missed or len(missed) == len(results):
+            ok = bool(results) and not missed
+            return ok, lambda _device: ok
+
+        def reached(device) -> bool:
+            routed = self.controller.transport_for_network(getattr(device, "network_id", None))
+            return not any(routed is transport for transport in missed)
+
+        return False, reached
+
+    @staticmethod
+    def _note_flags_sent(device, flags: int) -> None:
+        """Mirror the flags of a colour message onto the device it went to."""
+        device.flags = int(flags) & RL_FLAGS_STATE_MASK
+        if not int(flags) & RL_FLAG_KEEP_DIMMING:
+            device.dimmed = False
+
+    @staticmethod
     def _coerce_preset_values(flags, preset_id, brightness, *, fallback=None):
         if fallback is not None:
             flags = fallback.flags if flags is None else flags
@@ -135,12 +193,12 @@ class ControlService:
             brightness = fallback.brightness if brightness is None else brightness
         return int(flags) & 0xFF, int(preset_id) & 0xFF, int(brightness) & 0xFF
 
-    def _update_group_preset_cache(self, group_id: int, flags: int, preset_id: int, brightness: int) -> None:
+    def _update_group_preset_cache(self, group_id: int, flags: int, preset_id: int, brightness: int, *, reached) -> None:
         for device in self.controller.device_repository.list():
             try:
-                if (int(getattr(device, "groupId", 0)) & 0xFF) != group_id:
+                if (int(getattr(device, "groupId", 0)) & 0xFF) != group_id or not reached(device):
                     continue
-                device.flags = flags
+                self._note_flags_sent(device, flags)
                 device.presetId = preset_id
                 device.brightness = brightness
             except Exception:
@@ -161,9 +219,9 @@ class ControlService:
         device-table renders the new state immediately.
 
         Iteration 9: ``OPC_CONTROL`` is RESP_NONE on the wire (per
-        ``racelink_proto_auto.py::RULES``); per the operator's principle
-        — RESP_NONE control ops update local state immediately
-        (optimistic) — we mirror the just-sent fields here. The
+        ``racelink_proto_auto.py::RULES``), so nothing confirms it. The
+        just-sent fields are mirrored here as soon as the gateway has
+        sent the message, and only then. The
         symmetric eager-update for ``OPC_PRESET`` lives in
         ``send_device_preset`` / ``_update_group_preset_cache``.
 
@@ -174,7 +232,7 @@ class ControlService:
         ``rl_effect`` actions) shouldn't overwrite that.
         """
         try:
-            dev.flags = int(flags) & 0xFF
+            self._note_flags_sent(dev, flags)
             mode = params.get("mode")
             if mode is not None:
                 dev.effectId = int(mode) & 0xFF
@@ -195,10 +253,10 @@ class ControlService:
                 exc_info=True,
             )
 
-    def _update_group_control_cache(self, group_id: int, *, flags: int, params: dict, brightness_val: int, brightness_present: bool) -> None:
+    def _update_group_control_cache(self, group_id: int, *, flags: int, params: dict, brightness_val: int, brightness_present: bool, reached) -> None:
         for device in self.controller.device_repository.list():
             try:
-                if (int(getattr(device, "groupId", 0)) & 0xFF) != group_id:
+                if (int(getattr(device, "groupId", 0)) & 0xFF) != group_id or not reached(device):
                     continue
             except Exception:
                 logger.debug(
@@ -218,8 +276,8 @@ class ControlService:
     def send_device_indicate(self, target_device, indicator_type: int, duration_sec: int) -> bool:
         """Send OPC_INDICATE to a single node (receiver = last3 of target_device.addr).
 
-        Returns ``True`` if a frame was queued for the gateway, ``False`` if
-        the transport is not ready. No local state is updated: the indicator
+        Returns ``True`` if the gateway has sent the message, ``False`` if it
+        has not or the transport is not ready. No local state is updated: the indicator
         is a transient visual overlay on the device, and the device restores
         its pre-indicator state when ``duration_sec`` expires via the
         snapshot logic in ``racelink_wled.cpp``.
@@ -231,11 +289,12 @@ class ControlService:
         recv3 = mac_last3_from_hex(target_device.addr)
         type_b = int(indicator_type) & 0xFF
         dur_b = int(duration_sec) & 0xFF
-        transport.send_indicate(
+        if not self._was_sent(transport.send_indicate(
             recv3=recv3,
             indicator_type=type_b,
             duration_sec=dur_b,
-        )
+        ), "sendDeviceIndicate"):
+            return False
         logger.debug(
             "RL: Indicate device %s: type=%d duration=%ds",
             target_device.addr,
@@ -247,8 +306,8 @@ class ControlService:
     def send_device_preset(self, target_device, flags=None, preset_id=None, brightness=None) -> bool:
         """Send OPC_PRESET to a single node (receiver = last3 of targetDevice.addr).
 
-        Returns ``True`` if a frame was queued for the gateway, ``False``
-        if the transport is not ready. Pre-B2 fix this fell off the end
+        Returns ``True`` if the gateway has sent the message, ``False``
+        if it has not or the transport is not ready. Pre-B2 fix this fell off the end
         as ``None``, which the wrapper :meth:`send_wled_preset`
         misinterpreted as success — operators saw 200 OK with no packet
         on the wire.
@@ -266,15 +325,16 @@ class ControlService:
             fallback=target_device,
         )
 
-        transport.send_preset(
+        if not self._was_sent(transport.send_preset(
             recv3=recv3,
             group_id=group_id,
             flags=flags_b,
             preset_id=preset_b,
             brightness=brightness_b,
-        )
+        ), "sendDevicePreset"):
+            return False
 
-        target_device.flags = flags_b
+        self._note_flags_sent(target_device, flags_b)
         target_device.presetId = preset_b
         target_device.brightness = brightness_b
         logger.debug(
@@ -304,37 +364,14 @@ class ControlService:
           power-off) where the same group_id meaning is replicated
           across networks.
 
-        Returns ``True`` if at least one frame was queued, ``False``
-        when no transport could be addressed. Same B2 contract as
-        :meth:`send_device_preset`.
+        Returns ``True`` if every addressed gateway has sent the message,
+        ``False`` if one has not or no transport could be addressed. The
+        local cache changes only for devices whose gateway has sent it.
         """
         group_b = int(group_id) & 0xFF
         flags_b, preset_b, brightness_b = self._coerce_preset_values(flags, preset_id, brightness)
-        self._update_group_preset_cache(group_b, flags_b, preset_b, brightness_b)
-
-        if target is None:
-            transport = self._transport_for_group_send(group_b, "sendGroupPreset")
-            if transport is None:
-                return False
-            transport.send_preset(
-                recv3=b"\xFF\xFF\xFF",
-                group_id=group_b,
-                flags=flags_b,
-                preset_id=preset_b,
-                brightness=brightness_b,
-            )
-            return True
-
-        # Explicit target: cross-network broadcast.
-        transports = resolve_broadcast_transports(
-            self.controller, target,
-            label="sendGroupPreset",
-            fallback_transport=self.transport,
-        )
-        if not transports:
-            return False
-        broadcast_fanout(
-            transports,
+        ok, reached = self._send_to_group(
+            group_b,
             lambda t: t.send_preset(
                 recv3=b"\xFF\xFF\xFF",
                 group_id=group_b,
@@ -342,9 +379,13 @@ class ControlService:
                 preset_id=preset_b,
                 brightness=brightness_b,
             ),
-            label="sendGroupPreset",
+            target=target,
+            context="sendGroupPreset",
         )
-        return True
+        self._update_group_preset_cache(
+            group_b, flags_b, preset_b, brightness_b, reached=reached,
+        )
+        return ok
 
     def send_wled_preset(self, *, targetDevice=None, targetGroup=None, params=None,
                          target: Optional[BroadcastTarget] = None):
@@ -355,8 +396,8 @@ class ControlService:
 
         Flag handling is identical to :meth:`send_control` (protocol
         contract, ``racelink_proto.h`` byte 1 on both opcodes). Honours the
-        four user-intent flags from ``params``: ``arm_on_sync``, ``force_tt0``,
-        ``force_reapply``, ``offset_mode``. ``POWER_ON``/``HAS_BRI`` are
+        five user-intent flags from ``params``: ``arm_on_sync``, ``force_tt0``,
+        ``force_reapply``, ``offset_mode``, ``keep_dimming``. ``POWER_ON``/``HAS_BRI`` are
         derived from brightness and never passed through from the caller.
 
         ``target``: forwarded to :meth:`send_group_preset` for cross-network
@@ -375,6 +416,7 @@ class ControlService:
             force_tt0=bool(params.get("force_tt0")),
             force_reapply=bool(params.get("force_reapply")),
             offset_mode=bool(params.get("offset_mode")),
+            keep_dimming=bool(params.get("keep_dimming")),
         )
 
         # B2: propagate the underlying boolean — ``send_group_preset`` /
@@ -417,49 +459,32 @@ class ControlService:
         matching the pre-target-kwarg behaviour. ``targetDevice``
         sends are always unicast-routed and ignore ``target``.
 
-        Returns ``True`` if at least one frame was queued, ``False`` if no
-        transport could be addressed or no target was provided.
+        Returns ``True`` if every addressed gateway has sent the message,
+        ``False`` if one has not, no transport could be addressed or no
+        target was provided.
         """
         if targetGroup is not None:
             group_b = int(targetGroup) & 0xFF
-            if target is None:
-                transport = self._transport_for_group_send(group_b, "sendOffset")
-                if transport is None:
-                    return False
-                transport.send_offset(
-                    recv3=b"\xFF\xFF\xFF", group_id=group_b,
-                    mode=mode, **mode_params,
-                )
-                return True
-
-            # Explicit cross-network broadcast.
-            transports = resolve_broadcast_transports(
-                self.controller, target,
-                label="sendOffset",
-                fallback_transport=self.transport,
-            )
-            if not transports:
-                return False
-            broadcast_fanout(
-                transports,
+            ok, _reached = self._send_to_group(
+                group_b,
                 lambda t: t.send_offset(
                     recv3=b"\xFF\xFF\xFF", group_id=group_b,
                     mode=mode, **mode_params,
                 ),
-                label="sendOffset",
+                target=target,
+                context="sendOffset",
             )
-            return True
+            return ok
         if targetDevice is not None:
             transport = self._transport_for_device_send(targetDevice, "sendOffset")
             if transport is None:
                 return False
             recv3 = mac_last3_from_hex(targetDevice.addr)
             group_b = int(getattr(targetDevice, "groupId", 0)) & 0xFF
-            transport.send_offset(
+            return self._was_sent(transport.send_offset(
                 recv3=recv3, group_id=group_b,
                 mode=mode, **mode_params,
-            )
-            return True
+            ), "sendOffset")
         return False
 
     def send_rl_preset_by_id(
@@ -563,6 +588,8 @@ class ControlService:
         ``transport_for_group(targetGroup)`` — single-network send,
         matching the pre-target-kwarg behaviour. ``targetDevice``
         sends are always unicast-routed and ignore ``target``.
+
+        Return value and local cache follow :meth:`send_group_preset`.
         """
         # Stage 3 Part G: transport selection moves *after* the
         # target check below so the group-vs-device path can pick the
@@ -588,6 +615,7 @@ class ControlService:
             force_tt0=bool(params.get("force_tt0")),
             force_reapply=bool(params.get("force_reapply")),
             offset_mode=bool(params.get("offset_mode")),
+            keep_dimming=bool(params.get("keep_dimming")),
         )
 
         # Collect the kwargs for build_control_body(). Only pass fields
@@ -610,60 +638,39 @@ class ControlService:
 
         if targetGroup is not None:
             group_b = int(targetGroup) & 0xFF
-            # Local DTO mirror runs regardless of routing path so the
-            # frontend sees the new state immediately (RESP_NONE opcode).
-            self._update_group_control_cache(
+            ok, reached = self._send_to_group(
                 group_b,
-                flags=flags,
-                params=params,
-                brightness_val=brightness_val,
-                brightness_present=brightness_present,
-            )
-            if target is None:
-                transport = self._transport_for_group_send(group_b, "sendControl")
-                if transport is None:
-                    return False
-                transport.send_control(
-                    recv3=b"\xFF\xFF\xFF",
-                    group_id=group_b,
-                    flags=flags,
-                    **ctrl_kwargs,
-                )
-                return True
-
-            # Explicit cross-network broadcast.
-            transports = resolve_broadcast_transports(
-                self.controller, target,
-                label="sendControl",
-                fallback_transport=self.transport,
-            )
-            if not transports:
-                return False
-            broadcast_fanout(
-                transports,
                 lambda t: t.send_control(
                     recv3=b"\xFF\xFF\xFF",
                     group_id=group_b,
                     flags=flags,
                     **ctrl_kwargs,
                 ),
-                label="sendControl",
+                target=target,
+                context="sendControl",
             )
-            return True
+            self._update_group_control_cache(
+                group_b,
+                flags=flags,
+                params=params,
+                brightness_val=brightness_val,
+                brightness_present=brightness_present,
+                reached=reached,
+            )
+            return ok
         if targetDevice is not None:
             transport = self._transport_for_device_send(targetDevice, "sendControl")
             if transport is None:
                 return False
             recv3 = mac_last3_from_hex(targetDevice.addr)
             group_b = int(getattr(targetDevice, "groupId", 0)) & 0xFF
-            transport.send_control(
+            if not self._was_sent(transport.send_control(
                 recv3=recv3,
                 group_id=group_b,
                 flags=flags,
                 **ctrl_kwargs,
-            )
-            # Iteration 9: see _update_group_control_cache comment above —
-            # symmetric optimistic mirror for the unicast path.
+            ), "sendControl"):
+                return False
             self._apply_control_locally(
                 targetDevice,
                 flags=flags,
