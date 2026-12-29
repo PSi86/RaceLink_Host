@@ -2092,6 +2092,9 @@ class RaceLink_Host:
         return ok
 
     def forceGroups(self, args=None, sanityCheck: bool = True) -> None:
+        if self.race_active():
+            self._notify(f"Groups not sent: {RACE_IS_RUNNING}")
+            return
         logger.debug("Forcing all known devices to their stored groups.")
         groups = self.group_repository.list()
 

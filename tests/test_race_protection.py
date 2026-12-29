@@ -266,6 +266,17 @@ class WhatStopsTests(TwoGateways):
         self.assertEqual((self.a.questions(), self.b.questions()), ([], []))
         self.assertEqual(self.ui.notices, [f"No search: {race.RACE_IS_RUNNING}"])
 
+    def test_the_other_button_in_rotorhazard(self):
+        """Set all Groups sends every device a message, without the web page and its rules."""
+        with mock.patch.object(self.host, "setNodeGroupId") as send:
+            self.race.on = True
+            self.host.forceGroups({"manual": True})
+            send.assert_not_called()
+            self.assertEqual(self.ui.notices, [f"Groups not sent: {race.RACE_IS_RUNNING}"])
+            self.race.on = False
+            self.host.forceGroups({"manual": True})
+            self.assertEqual(send.call_count, len(self.host.device_repository.list()))
+
     def test_the_operator_learns_what_goes_on(self):
         for name, told in (("rf_migration", True), ("fwupdate", True), ("discover", False),
                            ("channel_scan", False), ("special_config", False), (None, False)):
