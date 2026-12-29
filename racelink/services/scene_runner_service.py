@@ -24,7 +24,9 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional
 
+from ..transport.broadcast_fanout import has_gateway, networks_of_group
 from ..transport.broadcast_target import BroadcastTarget
+from .fade_service import NO_GATEWAY
 from .group_change_gate import SCENE_REFUSED
 from .dispatch_planner import (
     ActionDispatchPlan,
@@ -313,8 +315,9 @@ class SceneRunnerService:
                 # Abort the rest of the scene on first failure when
                 # stop_on_error is on. ``degraded`` does NOT trigger abort
                 # — degraded means "ran with caveats" (e.g. unknown device
-                # target collapsed to a no-op); the runner saw a sensible
-                # outcome. Only outright ``ok=False`` terminates.
+                # target collapsed to a no-op, or a network without a
+                # gateway); the runner saw a sensible outcome. Only outright
+                # ``ok=False`` terminates.
                 if stop_on_error and not result.ok and not result.degraded:
                     aborted_at_index = index
                     # Append "skipped" placeholders for every remaining
@@ -547,6 +550,27 @@ class SceneRunnerService:
         logger.debug("scene runner: unknown op.sender %r — skipped", sender)
         return False
 
+    def _missed_networks(self, op) -> tuple[List[str], bool]:
+        """Networks this op is meant for that have no gateway, and whether that is all of them.
+
+        A network without devices is not missed. Without any gateway nothing is
+        reported here: then the whole scene is pointless, and the step fails.
+        """
+        if not getattr(self.controller, "transports", None):
+            return [], False
+        device = op.payload.get("targetDevice")
+        if device is not None:
+            wanted = {str(device.network_id)} if getattr(device, "network_id", None) else set()
+        elif op.target_group == 255 or op.sender == "send_sync":
+            wanted = set(networks_of_group(self.controller, 255))
+            if self._current_broadcast_scope is not None:
+                wanted &= set(self._current_broadcast_scope.network_ids)
+        else:
+            wanted = set(networks_of_group(self.controller, op.target_group))
+        networks = [self.controller.network_repository.get_by_id(nid) for nid in sorted(wanted)]
+        missed = [n for n in networks if n is not None and not has_gateway(self.controller, n.id)]
+        return [str(n.name or n.id) for n in missed], bool(missed) and len(missed) == len(wanted)
+
     def _execute_plan(
         self, *, index: int, kind: str, plan: ActionDispatchPlan, started: int,
     ) -> ActionResult:
@@ -556,6 +580,10 @@ class SceneRunnerService:
         the children have no receiver: the others go out. The offset_group
         container's per-phase ``detail`` (``offset_packets`` map +
         ``children`` list) is rebuilt from the per-op results.
+
+        An op that did not go out because its network has no gateway makes the
+        action degraded, not failed: the rest of the scene is for other
+        networks.
         """
         if plan.degraded and not any((op.detail or {}).get("phase") == "child" for op in plan.ops):
             return ActionResult(
@@ -570,10 +598,14 @@ class SceneRunnerService:
         # below sees what the wire just carried.
         op_outcomes: List[Dict[str, Any]] = []
         all_ok = True
+        missed: List[str] = []
         for op in plan.ops:
-            ok = self._dispatch_op(op)
-            op_outcomes.append({"ok": ok, "op": op})
-            if not ok:
+            names, all_missed = self._missed_networks(op)
+            ok = all_missed or self._dispatch_op(op)
+            op_outcomes.append({"ok": ok and not names, "op": op, "missed": _not_sent_in(names) if ok and names else None})
+            if ok:
+                missed.extend(name for name in names if name not in missed)
+            else:
                 all_ok = False
 
         # Build the action's detail. For offset_group containers the
@@ -591,10 +623,10 @@ class SceneRunnerService:
             detail = _strip_runtime_only(dict(plan.detail or {}))
             error = None if all_ok else "send_failed"
 
-        incomplete = plan.degraded and all_ok
+        incomplete = (plan.degraded or bool(missed)) and all_ok
         return ActionResult(
             index=index, kind=kind, ok=all_ok and not incomplete,
-            error=(plan.error or "degraded") if incomplete else error,
+            error=(_not_sent_in(missed) or plan.error or "degraded") if incomplete else error,
             degraded=incomplete,
             duration_ms=self._clock_ms() - started,
             detail=detail,
@@ -668,7 +700,8 @@ class SceneRunnerService:
         "Only these groups" go to the networks they are in, whatever the scope
         of the scene, like the groups of any other step. "All" and "all except"
         follow the scope. A fade nobody would see is degraded, like any other
-        step without a receiver; one that a network missed has failed.
+        step without a receiver or without a gateway for its network; one that
+        a gateway could not send has failed.
         """
         plan = plan_action_dispatch(action, **self._planner_inputs())
         if plan.degraded:
@@ -683,7 +716,8 @@ class SceneRunnerService:
             error = result.error
         return ActionResult(
             index=index, kind=KIND_FADE, ok=error is None, error=error,
-            degraded=bool(result and result.nobody),
+            degraded=bool(result and (
+                result.nobody or result.only_no_gateway and getattr(self.controller, "transports", None))),
             duration_ms=self._clock_ms() - started,
         )
 
@@ -754,6 +788,13 @@ class SceneRunnerService:
         )
 
 
+def _not_sent_in(names: List[str]) -> Optional[str]:
+    """Same wording as :attr:`FadeResult.error`."""
+    if not names:
+        return None
+    return "not sent in " + ", ".join(f"network {name} ({NO_GATEWAY})" for name in names)
+
+
 # ---- module-level detail helpers -----------------------------------------
 #
 # Kept at module scope so the per-action detail roll-up (offset_group's
@@ -814,7 +855,7 @@ def _build_offset_group_detail(
                 row["target_group"] = op.target_group
             if not ok:
                 row["stage"] = "offset"
-                row["error"] = "send_offset_failed"
+                row["error"] = outcome.get("missed") or "send_offset_failed"
             offset_packets[str(op.target_group)] = row
         elif phase == "child":
             child_idx = (op.detail or {}).get("child_index", 0)
@@ -823,8 +864,14 @@ def _build_offset_group_detail(
                 "index": child_idx, "kind": child_kind, "ok": True,
             })
             if not ok:
+                missed = outcome.get("missed")
+                # A real failure of one group counts more than a missing gateway of another.
+                if missed is None or entry["ok"]:
+                    entry["error"] = missed or "send_failed"
+                    entry.pop("degraded", None)
+                    if missed:
+                        entry["degraded"] = True
                 entry["ok"] = False
-                entry["error"] = "send_failed"
 
     # Children that planned to ZERO ops (degraded — e.g. unresolved
     # device target) need entries too — pull from child_plans.

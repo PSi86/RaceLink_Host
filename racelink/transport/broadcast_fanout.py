@@ -170,14 +170,57 @@ def broadcast_fanout(
     return results
 
 
+def serves_another_network(controller: Any, transport: Any, network_id: Any) -> bool:
+    """True if this gateway is known to belong to another network than this one.
+
+    A single gateway also takes the messages of devices it cannot be matched
+    with. That is right for one that was just swapped in and belongs to no
+    network yet, but in another network nobody would hear them.
+    """
+    bound = getattr(transport, "network_id", None)
+    if not bound or not network_id or str(bound) == str(network_id):
+        return False
+    networks = controller.network_repository
+    return networks.get_by_id(bound) is not None and networks.get_by_id(network_id) is not None
+
+
+def has_gateway(controller: Any, network_id: Any) -> bool:
+    """Whether a message for this network can go out at all."""
+    if controller.transport_for_network(network_id) is not None:
+        return True
+    attached = list(controller.transports)
+    return len(attached) == 1 and not serves_another_network(controller, attached[0], network_id)
+
+
+def networks_of_group(controller: Any, group_id: int) -> List[str]:
+    """The networks a message to this group is meant for.
+
+    A group with members is in one network. Group 0 and 255 are in none, their
+    devices can be in several.
+    """
+    group = next((g for no, g in enumerate(controller.group_repository.list()) if no == group_id), None)
+    if getattr(group, "network_id", None):
+        return [str(group.network_id)]
+    return sorted({
+        str(dev.network_id) for dev in controller.device_repository.list()
+        if group_id in (255, dev.groupId) and dev.network_id
+    })
+
+
 def resolve_group_transports(controller: Any, group_id: int, *, label: str, fallback_transport: Any = None) -> list:
     """The gateways a message to one group goes to.
 
-    A group with members is in one network, so that is one gateway, or none if
-    that network has none: a message on another network reaches nobody. Group 0
-    and 255 are in no network; their message goes to the networks of their
-    devices. For a group without devices it does not matter, nobody listens.
+    That is one gateway, or none if the network of the group has none: a
+    message on another network reaches nobody. For group 0 and 255 it is those
+    of their devices' networks. For a group without devices it does not matter,
+    nobody listens.
     """
+    attached = list(getattr(controller, "transports", None) or ())
+    if len(attached) == 1:
+        networks = networks_of_group(controller, group_id)
+        if networks and all(serves_another_network(controller, attached[0], nid) for nid in networks):
+            logger.warning("%s: group %d was not sent, %s", label, group_id, controller._no_route_hint(networks[0]))
+            return []
     try:
         routed = controller.transport_for_group(group_id)
     except Exception:
@@ -187,7 +230,6 @@ def resolve_group_transports(controller: Any, group_id: int, *, label: str, fall
     if routed is not None:
         return [routed]
 
-    attached = list(getattr(controller, "transports", None) or ())
     if len(attached) > 1:
         group = next((g for no, g in enumerate(controller.group_repository.list()) if no == group_id), None)
         network_id = getattr(group, "network_id", None)

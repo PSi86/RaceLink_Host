@@ -54,6 +54,7 @@ from racelink.transport import (
     LP,
     mac_last3_from_hex,
 )
+from racelink.transport.broadcast_fanout import serves_another_network
 
 logger = logging.getLogger(__name__)
 
@@ -478,6 +479,8 @@ class RaceLink_Host:
             routed = self.transport_for_network(net_id) if net_id else None
             if routed is not None:
                 return routed
+            if any(serves_another_network(self, t, net_id) for t in self._transports):
+                return None
         return self._transports[0] if len(self._transports) == 1 else None
 
     def reconcile_group_network(self, group_id) -> bool:

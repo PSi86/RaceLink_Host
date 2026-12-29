@@ -45,6 +45,7 @@ from ..transport.broadcast_fanout import (
     broadcast_fanout,
     resolve_broadcast_transports,
     resolve_group_transports,
+    serves_another_network,
 )
 from ..transport.broadcast_target import BroadcastTarget
 from ..transport.framing import mac_last3_from_hex
@@ -810,10 +811,11 @@ class GatewayService:
                     "sendStream: transport routing raised", exc_info=True,
                 )
             if transport is None:
-                if len(getattr(self.controller, "transports", None) or ()) > 1:
+                attached = list(getattr(self.controller, "transports", None) or ())
+                network_id = getattr(device, "network_id", None)
+                if len(attached) > 1 or any(serves_another_network(self.controller, t, network_id) for t in attached):
                     logger.warning(
-                        "sendStream: not sent to %s, %s", device.addr,
-                        self.controller._no_route_hint(getattr(device, "network_id", None)),
+                        "sendStream: not sent to %s, %s", device.addr, self.controller._no_route_hint(network_id),
                     )
                     return {"expected": 1, "acked": 0}
                 transport = self.transport

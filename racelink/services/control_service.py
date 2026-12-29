@@ -27,6 +27,7 @@ from ..transport.broadcast_fanout import (
     broadcast_fanout,
     resolve_broadcast_transports,
     resolve_group_transports,
+    serves_another_network,
 )
 from ..transport.broadcast_target import BroadcastTarget
 from ..transport.send_retry import send_when_free
@@ -77,12 +78,14 @@ class ControlService:
         if routed is None:
             # Same rule as ``setNodeGroupId``: only fall back to the single
             # slot when there is genuinely nothing to route by. With several
-            # transports attached, "unresolved" means the device's network
-            # has no gateway right now, and guessing a transport turns a
-            # clear configuration problem into a mystery timeout.
+            # transports attached, or one that belongs to another network,
+            # "unresolved" means the device's network has no gateway right
+            # now, and guessing a transport turns a clear configuration
+            # problem into a mystery timeout.
             transports = list(getattr(controller, "transports", None) or []) \
                 if controller is not None else []
-            if len(transports) > 1:
+            network_id = getattr(target_device, "network_id", None)
+            if len(transports) > 1 or any(serves_another_network(controller, t, network_id) for t in transports):
                 hint = ""
                 try:
                     hint = controller._no_route_hint(
@@ -150,8 +153,10 @@ class ControlService:
             results = broadcast_fanout(transports, lambda t: send_when_free(lambda: send(t)), label=context)
         sent = [r.transport for r in results if self._was_sent(r.outcome, context) and r.ok]
         ok = bool(results) and len(sent) == len(results)
-        if len(getattr(self.controller, "transports", None) or ()) <= 1:
-            return ok, lambda _device: ok
+        attached = list(getattr(self.controller, "transports", None) or ())
+        if len(attached) <= 1:
+            return ok, lambda device: ok and not any(
+                serves_another_network(self.controller, t, getattr(device, "network_id", None)) for t in attached)
 
         def reached(device) -> bool:
             routed = self.controller.transport_for_network(getattr(device, "network_id", None))

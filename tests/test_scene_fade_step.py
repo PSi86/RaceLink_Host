@@ -142,6 +142,7 @@ class PlanTests(unittest.TestCase):
         controller = types.SimpleNamespace(
             transport=transport, transports=[transport], transport_for_group=lambda _g: transport,
             transport_for_device=lambda _mac: None,
+            group_repository=types.SimpleNamespace(list=lambda: []),
             device_repository=types.SimpleNamespace(list=lambda: [device]))
         controller.dimming_watch = DimmingWatch(controller, None)
         device = types.SimpleNamespace(addr="AABBCCDDEEFF", groupId=1, flags=0, brightness=0,

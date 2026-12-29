@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 from ..domain import fade
-from ..transport.broadcast_fanout import broadcast_fanout
+from ..transport.broadcast_fanout import broadcast_fanout, serves_another_network
 from ..transport.broadcast_target import BroadcastTarget
 from ..transport.gateway_events import LP
 from ..transport.send_retry import RETRY_DELAY_S, send_when_free
@@ -44,6 +44,11 @@ class FadeResult:
     @property
     def ok(self) -> bool:
         return not self.nobody and not self.failed
+
+    @property
+    def only_no_gateway(self) -> bool:
+        """Every network that did not get it has no gateway."""
+        return bool(self.failed) and all(reason == NO_GATEWAY for _name, reason in self.failed)
 
     @property
     def error(self) -> Optional[str]:
@@ -129,9 +134,13 @@ class FadeService:
 
     def _transport(self, network_id: Optional[str]) -> Any:
         if network_id:
-            return self.controller.transport_for_network(network_id)
+            routed = self.controller.transport_for_network(network_id)
+            if routed is not None:
+                return routed
         transports = self.controller.transports
-        return transports[0] if len(transports) == 1 else None
+        if len(transports) != 1 or serves_another_network(self.controller, transports[0], network_id):
+            return None
+        return transports[0]
 
     def _network_name(self, network_id: Optional[str]) -> str:
         network = self.controller.network_repository.get_by_id(network_id) if network_id else None
