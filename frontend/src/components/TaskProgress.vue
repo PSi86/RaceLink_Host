@@ -33,9 +33,11 @@ const outcome = computed(() => {
 </script>
 
 <template>
-  <div v-if="running" class="grid gap-2 text-sm" role="status">
-    <div class="flex items-baseline justify-between gap-3">
-      <span class="min-w-0 truncate">{{ running.title }}: {{ running.text }}</span>
+  <!-- min-w-0: in the grid of a dialog a long text would push it wider. It
+       wraps, because what matters may be at its end (attempt 2 of 3). -->
+  <div v-if="running" class="grid min-w-0 gap-2 text-sm" role="status">
+    <div class="flex min-w-0 items-baseline justify-between gap-3">
+      <span class="min-w-0 [overflow-wrap:anywhere]">{{ running.title }}: {{ running.text }}</span>
       <span v-if="running.steps && running.step" class="shrink-0 tabular-nums text-muted-foreground">
         {{ running.step }} / {{ running.steps }}
       </span>
@@ -45,5 +47,5 @@ const outcome = computed(() => {
       <WaitRow v-for="w in waits" :key="w.wait.gateway_id" :name="w.name" :wait="w.wait" />
     </template>
   </div>
-  <p v-else-if="outcome" class="m-0 text-sm text-muted-foreground" role="status">{{ outcome }}</p>
+  <p v-else-if="outcome" class="m-0 min-w-0 text-sm text-muted-foreground [overflow-wrap:anywhere]" role="status">{{ outcome }}</p>
 </template>

@@ -9,8 +9,8 @@ defineProps<{ name: string; wait: TaskWait }>()
 </script>
 
 <template>
-  <div class="grid gap-1 text-sm">
-    <div class="flex items-baseline justify-between gap-3">
+  <div class="grid min-w-0 gap-1 text-sm">
+    <div class="flex min-w-0 items-baseline justify-between gap-3">
       <span class="min-w-0 truncate font-medium">{{ name }}</span>
       <span class="shrink-0 text-muted-foreground">{{ waitText(wait) }}</span>
     </div>
