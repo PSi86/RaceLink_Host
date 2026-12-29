@@ -2030,7 +2030,6 @@ class RaceLink_Host:
             data0=0, data1=0, data2=0, data3=0,
             recv3=recv3,
             wait_for_ack=True,
-            timeout_s=6.0,
         )
         if not ok:
             logger.warning(

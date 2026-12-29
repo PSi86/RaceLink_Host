@@ -2854,7 +2854,6 @@ def register_api_routes(bp, ctx):
                 data3=d3,
                 recv3=recv3,
                 wait_for_ack=True,
-                timeout_s=6.0,
                 on_wait=ctx.tasks.wait_reporter(),
             )
             if not ok:

@@ -9,7 +9,7 @@ import time
 import unittest
 from unittest import mock
 
-from racelink.services import onboarding_service, rf_migration_service
+from racelink.services import onboarding_service, rf_migration_service, rf_timing
 from racelink.transport import LP
 from racelink.transport.gateway_serial import SendOutcome
 from tests.test_group_restore import GW_A, NODE_1, NODE_2, NODE_3
@@ -139,9 +139,8 @@ class ProgressTests(StableGroupNumbers):
         self.assertEqual((task["state"], radio.sent), ("done", [("config", NODE_1[-6:])] * 2))
 
     def setting_window(self, seconds):
-        """6 s per attempt, only shorter."""
-        send = self.host.sendConfig
-        return mock.patch.object(self.host, "sendConfig", lambda **kw: send(**{**kw, "timeout_s": seconds}))
+        """The time that every message to one node gets, only shorter."""
+        return mock.patch.object(rf_timing, "UNICAST_ATTEMPT_TIMEOUT_S", seconds)
 
     def test_an_unconfirmed_setting_is_an_error_and_not_stored(self):
         dev = self.device(NODE_1, 3)

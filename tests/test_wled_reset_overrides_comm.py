@@ -78,6 +78,8 @@ class SendWledResetOverridesTests(unittest.TestCase):
         self.assertEqual((call["data0"], call["data1"], call["data2"], call["data3"]), (0, 0, 0, 0))
         self.assertEqual(call["recv3"], bytes.fromhex("DDEEFF"))
         self.assertTrue(call["wait_for_ack"])
+        # The node confirms before it resets, so it gets no more time than usual.
+        self.assertIsNone(call.get("timeout_s"))
 
     def test_resets_wled_specials_to_schema_defaults_on_success(self):
         dev = _make_wled(custom_overrides={

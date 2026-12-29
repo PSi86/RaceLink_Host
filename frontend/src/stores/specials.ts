@@ -148,7 +148,7 @@ export const useSpecialsStore = defineStore('specials', () => {
    *  schema; the host packs the appropriate ``data0..3`` bytes.
    *
    *  The answer to the request only says that the host has started to
-   *  send it, which can take 18 s with a silent device. The value counts
+   *  send it, which can take 5 s with a silent device. The value counts
    *  as that of the device when the task is done, because then the device
    *  has confirmed it. So no further question is needed.
    */
