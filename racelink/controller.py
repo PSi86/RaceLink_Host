@@ -21,6 +21,7 @@ from racelink.domain import (
 )
 from racelink.domain.group_numbers import GroupLayoutError, check_free_number, check_group_name
 from racelink.domain.node_config import MAC_FILTER_BIT, OPT_FORGET_MASTER
+from racelink.domain.race import RACE_IS_RUNNING, TASKS_THAT_GO_ON
 from racelink.domain.rf_channels import refresh_channel_id
 from racelink.services import (
     ConfigService,
@@ -319,6 +320,14 @@ class RaceLink_Host:
         if callable(notify):
             notify(message)
 
+    def _alert(self, message: str) -> None:
+        """Like :meth:`_notify`, but it stays until the operator closes it."""
+        alert = getattr(getattr(self._host_api, "ui", None), "message_alert", None)
+        if callable(alert):
+            alert(message)
+        else:
+            self._notify(message)
+
     def _broadcast_ui(self, panel: str) -> None:
         ui = getattr(self._host_api, "ui", None)
         broadcaster = getattr(ui, "broadcast_ui", None) if ui else None
@@ -333,6 +342,24 @@ class RaceLink_Host:
         channel change, ...) uses the radio."""
         task_manager = self._task_manager
         return bool(task_manager is not None and task_manager.is_running())
+
+    def race_active(self) -> bool:
+        """True from the staging of a race until it is stopped.
+
+        The race comes first then: nothing asks many devices for an answer, and
+        nothing changes a channel or many group numbers, see
+        :mod:`racelink.web.race_rules`. Read from the timing system every time,
+        so there is no state here that could be left behind. Without one there
+        is no race to know about.
+        """
+        source = getattr(self._host_api, "event_source", None)
+        try:
+            return bool(source.race_active()) if source is not None else False
+        except Exception:
+            # An older plugin does not have it. A question that fails must not
+            # stop the race either.
+            logger.debug("RaceLink: the race state could not be read", exc_info=True)
+            return False
 
     @property
     def device_repository(self):
@@ -1763,6 +1790,23 @@ class RaceLink_Host:
                 logger.exception("RaceLink: error shutting down gateway service")
         self.ready = False
 
+    def onRaceStage(self, _args) -> None:
+        """Tell the operator if something is running that disturbs the race.
+
+        A search, a status query and a channel scan end by themselves, see
+        :meth:`race_active`. The rest cannot stop halfway without leaving
+        devices behind.
+        """
+        task_manager = self._task_manager
+        task = task_manager.snapshot() if task_manager is not None and task_manager.is_running() else None
+        name = task["name"] if task else None
+        logger.info("RaceLink: staging a race%s", f", task {name} is running" if name else "")
+        if name in TASKS_THAT_GO_ON:
+            self._alert(
+                f"RaceLink is still busy: {TASKS_THAT_GO_ON[name]}. It cannot be stopped halfway. "
+                "Until it has finished, colours and effects can fail to reach the devices."
+            )
+
     def onRaceStart(self, _args) -> None:
         logger.warning("RaceLink Race Start Event")
 
@@ -1813,6 +1857,7 @@ class RaceLink_Host:
             first_answer_wait=self._first_answer_wait_s,
             on_wait=on_wait,
             new_group_name=newGroupName,
+            stop=self.race_active,
         )
         self._notify(self._search_summary(result))
         return result
@@ -1820,9 +1865,10 @@ class RaceLink_Host:
     def _search_summary(self, result: dict) -> str:
         """What a search has found and changed, in one text for the operator."""
         found = int(result.get("found", 0) or 0)
+        end = "stopped because a race has begun" if result.get("stopped") else "finished"
         if not found:
-            return "Search finished, no device found."
-        text = f"Search finished, {found} device{'' if found == 1 else 's'} found."
+            return f"Search {end}, no device found."
+        text = f"Search {end}, {found} device{'' if found == 1 else 's'} found."
 
         def are(count: int) -> str:
             return "it is" if count == 1 else "they are"
@@ -1869,6 +1915,8 @@ class RaceLink_Host:
         """
         try:
             groups = self.group_repository.list()
+            if self.race_active():
+                raise GroupLayoutError(RACE_IS_RUNNING)
             if self._task_manager is not None and self._task_manager.is_running():
                 raise GroupLayoutError("RaceLink is busy with something else, try again in a moment.")
             if groupId is not None and not (int(groupId) and group_exists(groups, groupId)):
@@ -1901,7 +1949,8 @@ class RaceLink_Host:
         groupFilter: int = 255,
         targetDevice: Optional[RL_Device] = None,
     ) -> int:
-        result = self.status_service.get_status(group_filter=groupFilter, target_device=targetDevice)
+        result = self.status_service.get_status(
+            group_filter=groupFilter, target_device=targetDevice, stop=self.race_active)
         return int(result.get("updated", 0) or 0)
 
     def setNodeGroupId(

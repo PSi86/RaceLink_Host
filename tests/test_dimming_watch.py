@@ -204,11 +204,11 @@ class WhenItAsksTests(unittest.TestCase):
         self.now = 1000.0
         self.dev = types.SimpleNamespace(addr=NODE_1, groupId=1, dimmed=False)
         self.transport = types.SimpleNamespace(ident_mac=GW_A)
-        self.busy = {"task": False, "scene": False}
+        self.busy = {"task": False, "scene": False, "race": False}
         self.controller = types.SimpleNamespace(
             transports=[self.transport], transport_for_device=lambda _mac: self.transport,
             device_repository=types.SimpleNamespace(list=lambda: [self.dev]),
-            is_task_running=lambda: self.busy["task"],
+            is_task_running=lambda: self.busy["task"], race_active=lambda: self.busy["race"],
             group_change_gate=types.SimpleNamespace(is_busy=lambda: self.busy["scene"]),
         )
         self.asked = []

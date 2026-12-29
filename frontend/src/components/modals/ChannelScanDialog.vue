@@ -105,6 +105,8 @@ interface ChannelScanResult {
     known_count: number
     unknown_count: number
   }
+  /** A race has begun, the rest was not searched. */
+  stopped?: boolean
   error?: string | null
 }
 
@@ -305,6 +307,10 @@ function close() {
             {{ finalResult.summary.unknown_count }} unknown)
           </div>
         </div>
+        <p v-if="finalResult.error" class="mb-2 text-red-400" role="alert">{{ finalResult.error }}</p>
+        <p v-if="finalResult.stopped" class="mb-2 text-amber-400" role="status">
+          The scan was stopped because a race has begun. Only the channels below were searched.
+        </p>
         <table class="w-full text-xs">
           <thead>
             <tr class="text-left text-muted-foreground">

@@ -39,6 +39,10 @@ watch(
     if (gateway.task.name !== 'status') return
     const result = gateway.task.result as Record<string, unknown> | null
     if (!result) return
+    if (result.stopped) {
+      toast.show('The status query was stopped because a race has begun. Devices that were not heard keep their state.')
+      return
+    }
     const updated = Number(result.updated ?? 0)
     const retried = Number(result.retried ?? 0)
     const retriedSuccess = Number(result.retried_success ?? 0)

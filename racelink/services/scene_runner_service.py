@@ -26,6 +26,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 from ..transport.broadcast_fanout import has_gateway, networks_of_group
 from ..transport.broadcast_target import BroadcastTarget
+from ..transport.gateway_events import OFF_CHANNEL_TEXT
 from .fade_service import NO_GATEWAY
 from .group_change_gate import SCENE_REFUSED
 from .dispatch_planner import (
@@ -550,6 +551,29 @@ class SceneRunnerService:
         logger.debug("scene runner: unknown op.sender %r — skipped", sender)
         return False
 
+    def _networks_of(self, op) -> set:
+        """Ids of the networks this op is meant for. One without devices is not among them."""
+        device = op.payload.get("targetDevice")
+        if device is not None:
+            return {str(device.network_id)} if getattr(device, "network_id", None) else set()
+        if op.target_group == 255 or op.sender == "send_sync":
+            wanted = set(networks_of_group(self.controller, 255))
+            if self._current_broadcast_scope is not None:
+                wanted &= set(self._current_broadcast_scope.network_ids)
+            return wanted
+        return set(networks_of_group(self.controller, op.target_group))
+
+    def _why_failed(self, op) -> Optional[str]:
+        """The reason for the operator, if it is a gateway that is on another channel."""
+        away = {
+            str(getattr(t, "network_id", None)) for t in getattr(self.controller, "transports", None) or ()
+            if getattr(t, "is_off_channel", False)
+        }
+        if not away:
+            return None
+        networks = [self.controller.network_repository.get_by_id(nid) for nid in sorted(away & self._networks_of(op))]
+        return _not_sent_in([str(n.name or n.id) for n in networks if n is not None], OFF_CHANNEL_TEXT)
+
     def _missed_networks(self, op) -> tuple[List[str], bool]:
         """Networks this op is meant for that have no gateway, and whether that is all of them.
 
@@ -558,15 +582,7 @@ class SceneRunnerService:
         """
         if not getattr(self.controller, "transports", None):
             return [], False
-        device = op.payload.get("targetDevice")
-        if device is not None:
-            wanted = {str(device.network_id)} if getattr(device, "network_id", None) else set()
-        elif op.target_group == 255 or op.sender == "send_sync":
-            wanted = set(networks_of_group(self.controller, 255))
-            if self._current_broadcast_scope is not None:
-                wanted &= set(self._current_broadcast_scope.network_ids)
-        else:
-            wanted = set(networks_of_group(self.controller, op.target_group))
+        wanted = self._networks_of(op)
         networks = [self.controller.network_repository.get_by_id(nid) for nid in sorted(wanted)]
         missed = [n for n in networks if n is not None and not has_gateway(self.controller, n.id)]
         return [str(n.name or n.id) for n in missed], bool(missed) and len(missed) == len(wanted)
@@ -599,10 +615,16 @@ class SceneRunnerService:
         op_outcomes: List[Dict[str, Any]] = []
         all_ok = True
         missed: List[str] = []
+        why: Optional[str] = None
         for op in plan.ops:
             names, all_missed = self._missed_networks(op)
             ok = all_missed or self._dispatch_op(op)
-            op_outcomes.append({"ok": ok and not names, "op": op, "missed": _not_sent_in(names) if ok and names else None})
+            reason = None if ok else self._why_failed(op)
+            why = why or reason
+            op_outcomes.append({
+                "ok": ok and not names, "op": op, "missed": _not_sent_in(names) if ok and names else None,
+                "why": reason,
+            })
             if ok:
                 missed.extend(name for name in names if name not in missed)
             else:
@@ -614,14 +636,14 @@ class SceneRunnerService:
         # carries through (e.g. preset_key).
         if kind == KIND_OFFSET_GROUP:
             detail = _build_offset_group_detail(plan, op_outcomes)
-            error = None if all_ok else "offset_group_partial_failure"
+            error = None if all_ok else why or "offset_group_partial_failure"
             # Empty plan with no ops AND no children → not-ok per
             # historical behaviour ("nothing to do, mark failed").
             if all_ok and not plan.ops and detail.get("child_count", 0) == 0:
                 all_ok = False
         else:
             detail = _strip_runtime_only(dict(plan.detail or {}))
-            error = None if all_ok else "send_failed"
+            error = None if all_ok else why or "send_failed"
 
         incomplete = (plan.degraded or bool(missed)) and all_ok
         return ActionResult(
@@ -788,11 +810,11 @@ class SceneRunnerService:
         )
 
 
-def _not_sent_in(names: List[str]) -> Optional[str]:
+def _not_sent_in(names: List[str], why: str = NO_GATEWAY) -> Optional[str]:
     """Same wording as :attr:`FadeResult.error`."""
     if not names:
         return None
-    return "not sent in " + ", ".join(f"network {name} ({NO_GATEWAY})" for name in names)
+    return "not sent in " + ", ".join(f"network {name} ({why})" for name in names)
 
 
 # ---- module-level detail helpers -----------------------------------------
@@ -855,7 +877,7 @@ def _build_offset_group_detail(
                 row["target_group"] = op.target_group
             if not ok:
                 row["stage"] = "offset"
-                row["error"] = outcome.get("missed") or "send_offset_failed"
+                row["error"] = outcome.get("missed") or outcome.get("why") or "send_offset_failed"
             offset_packets[str(op.target_group)] = row
         elif phase == "child":
             child_idx = (op.detail or {}).get("child_index", 0)
@@ -867,7 +889,7 @@ def _build_offset_group_detail(
                 missed = outcome.get("missed")
                 # A real failure of one group counts more than a missing gateway of another.
                 if missed is None or entry["ok"]:
-                    entry["error"] = missed or "send_failed"
+                    entry["error"] = missed or outcome.get("why") or "send_failed"
                     entry.pop("degraded", None)
                     if missed:
                         entry["degraded"] = True

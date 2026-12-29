@@ -73,6 +73,14 @@ from .pending_requests import (
 from . import rf_timing
 from .wait_report import report_wait
 
+#: How often a gateway is told to go back to its channel, 1 s each.
+RETURN_ATTEMPTS = 3
+#: What the operator can do when it has not worked.
+NOT_BACK_ON_CHANNEL = (
+    "The gateway has not confirmed that it is back on its channel. Unplug it and plug "
+    "it in again. Until then nothing is sent to its network."
+)
+
 logger = logging.getLogger(__name__)
 
 
@@ -122,8 +130,6 @@ class GatewayService:
         # listens on (None for all) and the nodes waiting for their group. See
         # ``hold_group_restores``. Guarded by ``_auto_reassign_lock``.
         self._group_restore_holds: list[tuple[Optional[str], dict[str, tuple]]] = []
-        # Gateways that are on another channel for a moment, see ``set_off_channel``.
-        self._off_channel: set[str] = set()
         # Per-MAC threading.Event signalling "device sent IDENTIFY_REPLY".
         # Used by OTA to gate "next device starts" on "previous device
         # rebooted and re-registered on RaceLink radio". The event is
@@ -220,7 +226,7 @@ class GatewayService:
         or hard ceiling reached.
 
         Returns ``(collected_events, reason)`` where ``reason ∈
-        {"count", "idle", "max_timeout", "no_reply"}``. The matcher is
+        {"count", "idle", "max_timeout", "no_reply", "stopped"}``. The matcher is
         always removed from the registry in the ``finally`` block — safe
         to call multiple times if needed.
 
@@ -1324,6 +1330,8 @@ class GatewayService:
 
         if "reason" in result:
             result["ok"] = (result["reason"] == RF_CHANGE_OK)
+            if result["ok"] and persist and getattr(transport, "is_off_channel", False):
+                transport.back_on_channel()  # this is its channel from now on
             return result
 
         return {"ok": False, "error": "no reply within timeout"}
@@ -1974,7 +1982,7 @@ class GatewayService:
                         inferred_nid = self._network_id_for_gateway_id(
                             ev.get("gateway_id")
                         )
-                        if dev.network_id and str(ev.get("gateway_id") or "").upper() in self._off_channel:
+                        if dev.network_id and self._is_off_channel(ev.get("gateway_id")):
                             # Its answer on another channel does not say that
                             # it is in the network of this gateway.
                             inferred_nid = dev.network_id
@@ -2069,13 +2077,35 @@ class GatewayService:
             return ""
         return str(getattr(net, "name", "") or "") if net is not None else ""
 
-    def set_off_channel(self, transport, off: bool) -> None:
-        """Whether a gateway looks around on a channel that is not its network's."""
-        ident = str(getattr(transport, "ident_mac", "") or "").upper()
-        if off:
-            self._off_channel.add(ident)
-        else:
-            self._off_channel.discard(ident)
+    def _is_off_channel(self, gateway_id) -> bool:
+        """Whether a gateway looks around on a channel that is not its network's,
+        see :mod:`racelink.transport.off_channel`."""
+        ident = str(gateway_id or "").upper()
+        return any(
+            getattr(t, "is_off_channel", False) for t in getattr(self.controller, "transports", None) or ()
+            if str(getattr(t, "ident_mac", "") or "").upper() == ident
+        )
+
+    def return_to_channel(self, transport, rf_config: dict) -> bool:
+        """Bring a gateway back that was on another channel for a moment.
+
+        The gateway confirms the change when it has made it. Without that
+        nobody knows where it is: the messages to its network stay refused then
+        instead of being lost, until the gateway is connected again.
+        """
+        for _ in range(RETURN_ATTEMPTS):
+            try:
+                if self.set_gateway_rf_config(rf_config, persist=False, transport=transport).get("ok"):
+                    transport.back_on_channel()
+                    return True
+            except Exception:
+                logger.exception("return_to_channel: set_gateway_rf_config raised")
+        transport.leave_channel()  # nobody has to wait for it any more
+        logger.error(
+            "%s has not confirmed that it is back on its channel. Nothing is sent to its "
+            "network until it is connected again.", self._gateway_label_for_transport(transport),
+        )
+        return False
 
     def _relocate_device_network(self, dev, new_nid: str) -> None:
         """Follow a device that turned up on another network's gateway.

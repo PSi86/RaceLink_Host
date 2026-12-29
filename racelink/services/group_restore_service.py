@@ -147,14 +147,14 @@ class GroupRestoreService:
             if not self._wait_until_free(transport):
                 break
             with self.gateway_service.hold_group_restores(transport.ident_mac) as waiting:
-                self.discovery_service.discover_devices(
-                    group_filter=0, transport=transport,
-                )
+                stopped = self.discovery_service.discover_devices(
+                    group_filter=0, transport=transport, stop=self.controller.race_active,
+                ).get("stopped")
             new = set(waiting) - found
             for mac in waiting:
                 self.gateway_service.wait_for_auto_restore(mac, RESTORE_WAIT_S)
             found |= new
-            quiet = 0 if new else quiet + 1
+            quiet = 0 if new or stopped else quiet + 1
             if quiet >= QUIET_ROUNDS:
                 break
         if found:
@@ -165,13 +165,13 @@ class GroupRestoreService:
         return found
 
     def _wait_until_free(self, transport) -> bool:
-        """Wait for a running task to finish. False when the transport is gone
-        or the host shuts down."""
+        """Wait for a running task and a race to end. False when the transport
+        is gone or the host shuts down."""
         while not self._stop.is_set():
             attached = getattr(self.controller, "transports", None) or []
             if not any(t is transport for t in attached):
                 return False
-            if not self.controller.is_task_running():
+            if not self.controller.is_task_running() and not self.controller.race_active():
                 return True
             self._stop.wait(BUSY_POLL_S)
         return False

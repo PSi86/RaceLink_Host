@@ -483,6 +483,8 @@ def _send_failure_text(outcome) -> str:
         return "the gateway did not confirm the message, it may not have been sent"
     if code == "USB_ERROR":
         return f"writing to the gateway failed: {outcome.detail}"
+    if code == "OFF_CHANNEL":
+        return f"{outcome.detail}, nothing was sent"
     return "no gateway for this device, nothing was sent"
 
 
@@ -1489,6 +1491,8 @@ def register_api_routes(bp, ctx):
         def _progress(payload):
             ctx.tasks.step(dict(payload))
 
+        race_active = getattr(ctx.rl_instance, "race_active", None)
+
         def _runner():
             return scan.scan_region(
                 gateway_id=ident_mac,
@@ -1497,6 +1501,7 @@ def register_api_routes(bp, ctx):
                 identify_dwell_s=dwell,
                 progress_cb=_progress,
                 on_wait=ctx.tasks.wait_reporter(),
+                **({"stop": race_active} if race_active is not None else {}),
             )
 
         task = ctx.tasks.start(
@@ -2178,6 +2183,7 @@ def register_api_routes(bp, ctx):
                 "nodes": nodes,
                 **asked,
                 "createdGroupIds": created,
+                "stopped": bool(result.get("stopped")),
             }
 
         asked = {
@@ -2204,12 +2210,18 @@ def register_api_routes(bp, ctx):
             updated = 0
             retried = 0
             retried_success = 0
+            stopped = False
+            race_active = getattr(ctx.rl_instance, "race_active", None)
             status_service = getattr(ctx.rl_instance, "status_service", None)
             if selection:
                 # Selection-based "Get Status" is already a per-device
                 # series of unicasts — no retry pass needed (each
                 # device gets its full idle-timeout window already).
                 for index, mac in enumerate(selection, start=1):
+                    # A single device may be asked during a race too.
+                    if len(selection) > 1 and race_active is not None and race_active():
+                        stopped = True
+                        break
                     ctx.tasks.step({
                         "groupId": group_id, "selectionCount": len(selection),
                         "index": index, "total": len(selection), "addr": mac,
@@ -2222,7 +2234,9 @@ def register_api_routes(bp, ctx):
                 if status_service is not None:
                     result = status_service.get_status(
                         group_filter=group_filter, on_wait=ctx.tasks.wait_reporter(),
+                        stop=race_active,
                     ) or {}
+                    stopped = bool(result.get("stopped"))
                     updated = int(result.get("updated") or 0)
                     retried = int(result.get("retried") or 0)
                     rr = result.get("retried_responders")
@@ -2236,6 +2250,7 @@ def register_api_routes(bp, ctx):
                 "retried_success": retried_success,
                 "groupId": group_id,
                 "selectionCount": len(selection) if selection else 0,
+                "stopped": stopped,
             }
 
         task = ctx.tasks.start("status", do_status, meta={"groupId": group_id, "selectionCount": len(selection) if selection else 0})

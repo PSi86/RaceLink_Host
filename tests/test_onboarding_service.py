@@ -11,10 +11,12 @@ contract of the multi-phase flow.
 from __future__ import annotations
 
 import unittest
+from contextlib import nullcontext
 
 from racelink.domain import RL_Device
 from racelink.services.onboarding_service import OnboardingService
 from racelink.state.repository import DeviceRepository
+from racelink.transport.off_channel import OffChannel
 
 
 _OLD_CFG = {
@@ -48,8 +50,11 @@ class FakeGatewayService:
     def query_gateway_rf_config(self, *, transport=None):
         return {"ok": True, "rf_config": dict(_NEW_CFG)}
 
-    def set_off_channel(self, transport, off):
-        pass
+    def hold_group_restores(self, _ident=None):
+        return nullcontext({})
+
+    def return_to_channel(self, transport, rf_config):
+        return self.set_gateway_rf_config(rf_config, persist=False, transport=transport)["ok"]
 
     def query_node_rf_config(self, mac, **_kw):
         return {"ok": False}
@@ -70,7 +75,7 @@ class FakeDiscoveryService:
         self.calls: list[dict] = []
         self._queue = list(responders_per_call or [])
 
-    def discover_devices(self, *, group_filter=255, target_device=None, add_to_group=-1, on_wait=None):
+    def discover_devices(self, *, group_filter=255, target_device=None, add_to_group=-1, on_wait=None, **_kw):
         self.calls.append({"group_filter": group_filter})
         if self._queue:
             responders = self._queue.pop(0)
@@ -85,6 +90,7 @@ class FakeController:
         self.discovery_service = discovery if discovery is not None else FakeDiscoveryService([])
         self.gateway_service = gateway if gateway is not None else FakeGatewayService()
         self.group_assignments: list[tuple] = []
+        self.transport = OffChannel()
 
     @property
     def device_repository(self):

@@ -435,6 +435,8 @@ export interface DiscoverResult {
   found: number
   nodes: FoundDevice[]
   discoveryGroup: number | 'all'
+  /** A race has begun, so not every device had the time to answer. */
+  stopped?: boolean
 }
 
 // ---- Specials (per-capability options/functions schema) -------------

@@ -80,13 +80,13 @@ describe('ChannelScanDialog', () => {
     expect(wrapper.findAll('input[type="checkbox"]')).toHaveLength(2)
   })
 
-  async function showResult(rows: unknown[]) {
+  async function showResult(rows: unknown[], over: Record<string, unknown> = {}) {
     const wrapper = await openDialog()
     useGatewayStore().task = {
       name: 'channel_scan', state: 'done',
       result: { ok: true, gateway_id: 'GW-A', region: 'EU868', channels_scanned: [1],
                 channels_result: rows, all_known: [], all_unknown: [],
-                summary: { channels: rows.length, responders_total: 0, known_count: 0, unknown_count: 0 } },
+                summary: { channels: rows.length, responders_total: 0, known_count: 0, unknown_count: 0 }, ...over },
     } as never
     await flushPromises()
     return wrapper
@@ -116,5 +116,16 @@ describe('ChannelScanDialog', () => {
     expect(rows[1]!.text()).toContain('Gate 7')
     expect(rows[1]!.text()).not.toContain('null')
     expect(rows[2]!.text()).toContain('BAD_RANGE')
+  })
+
+  it('says that a race has ended the scan', async () => {
+    const wrapper = await showResult([row({ error: 'not finished' })], { stopped: true })
+    expect(wrapper.text()).toContain('stopped because a race has begun')
+    expect((await showResult([row({})])).text()).not.toContain('race')
+  })
+
+  it('says what went wrong with the gateway', async () => {
+    const wrapper = await showResult([row({})], { ok: false, error: 'Unplug it and plug it in again.' })
+    expect(wrapper.text()).toContain('Unplug it and plug it in again.')
   })
 })

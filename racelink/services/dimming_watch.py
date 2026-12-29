@@ -166,6 +166,7 @@ class DimmingWatch:
             and now - max(self._last_race, self._armed_at) >= RACE_QUIET_S
             and now - self._last_sent.get(ident, float("-inf")) >= QUIET_S
             and not self.controller.is_task_running()
+            and not self.controller.race_active()
             and not self.controller.group_change_gate.is_busy()
         )
 

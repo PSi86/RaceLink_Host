@@ -14,6 +14,7 @@ logger = logging.getLogger(__name__)
 
 from ..services import OTAService, PresetsService, create_host_wifi_service
 from .api import register_api_routes
+from .race_rules import register_race_rules
 from .sse import _DefaultLock, SSEBridge
 from .tasks import TaskManager
 
@@ -360,6 +361,8 @@ def create_racelink_web_blueprint(
         return _render_spa_shell()
 
     sse.register_routes(bp, tasks, runtime.rl_instance)
+    # Asked for every request, not taken once: a race begins at any time.
+    register_race_rules(bp, lambda: _race_active(ctx.rl_instance))
     api_state = register_api_routes(bp, ctx)
 
     api_state["ensure_presets_loaded"]()
@@ -388,6 +391,11 @@ def register_racelink_web(
         logger.info("RaceLink UI blueprint registered at %s", display_prefix)
 
     return bp
+
+
+def _race_active(rl_instance) -> bool:
+    race_active = getattr(rl_instance, "race_active", None)
+    return bool(callable(race_active) and race_active())
 
 
 def register_rl_blueprint(

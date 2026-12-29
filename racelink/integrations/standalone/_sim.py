@@ -34,6 +34,7 @@ from ...transport.gateway_events import (
     RF_CHANGE_REASON_NAME,
 )
 from ...transport.gateway_serial import SendOutcome
+from ...transport.off_channel import OffChannel
 
 logger = logging.getLogger(__name__)
 
@@ -67,7 +68,7 @@ def is_sim_enabled() -> bool:
     return os.environ.get("RACELINK_SIM", "").strip().lower() in _TRUE
 
 
-class FakeRfTransport:
+class FakeRfTransport(OffChannel):
     """A hardware-free stand-in for :class:`GatewaySerialTransport`.
 
     Quacks like an RF transport (``kind="rf"``, a gateway ``ident_mac``, the
@@ -84,6 +85,7 @@ class FakeRfTransport:
     kind = "rf"
 
     def __init__(self, ident_mac: str, rf_config: dict, nodes: dict | None = None):
+        super().__init__()
         self._sim_nodes = dict(nodes or {})
         self.ident_mac = str(ident_mac).upper()
         self.network_id = None  # stamped by the controller's auto-bind

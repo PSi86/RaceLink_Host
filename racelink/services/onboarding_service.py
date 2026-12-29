@@ -39,6 +39,7 @@ import logging
 from typing import Iterable, Optional
 
 from ..domain.rf_policy import format_occupants, occupants_of
+from .gateway_service import NOT_BACK_ON_CHANNEL
 from .rf_migration_service import _rf_equal, count_as_moved, devices_on_channel, greet, ready_to_move
 from .wait_report import wait_for_restart
 
@@ -326,7 +327,8 @@ class OnboardingService:
         # Phase 1 — Volatile gateway switch to OLD settings.
         self._emit_progress(progress_cb, stage="gw-volatile-old", index=1, total=6)
         result["stage"] = "gw-volatile-old"
-        gateway.set_off_channel(transport, not _rf_equal(old_rf_config, current))
+        if not _rf_equal(old_rf_config, current):
+            transport.leave_channel()
         moved_for_good = False
         try:
             gw_old = gateway.set_gateway_rf_config(old_rf_config, persist=False, transport=transport)
@@ -391,11 +393,8 @@ class OnboardingService:
         finally:
             if not moved_for_good:
                 # Not left behind on the old channel, where nobody expects it.
-                try:
-                    gateway.set_gateway_rf_config(current, persist=False, transport=transport)
-                except Exception:
-                    logger.exception("onboarding case_b: the gateway stays on the old settings")
-            gateway.set_off_channel(transport, False)
+                if not gateway.return_to_channel(transport, current):
+                    result["error"] = ". ".join(filter(None, (result.get("error"), NOT_BACK_ON_CHANNEL)))
 
         # Phase 5 — Wait for the gateway to come back, then ask everybody.
         self._emit_progress(progress_cb, stage="wait-reboot", index=5, total=6)

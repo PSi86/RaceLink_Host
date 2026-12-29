@@ -26,6 +26,13 @@ class EventSource:
     def get_current_heat_slot_list(self) -> List[tuple]:
         return []
 
+    def race_active(self) -> bool:
+        """True from the staging of a race until it is stopped.
+
+        Asked again every time, so it has to say what is true now.
+        """
+        return False
+
     def snapshot(self) -> Dict[str, Any]:
         return {}
 

@@ -26,6 +26,7 @@ from racelink.domain.rf_channels import (
     list_retired_channels,
 )
 from racelink.services.channel_scan_service import ChannelScanService
+from racelink.transport.off_channel import OffChannel
 
 
 # A fake "currently persisted" gateway config — what the gateway is on
@@ -44,8 +45,9 @@ _PRE_SCAN_CFG = {
 # ---- fakes ----------------------------------------------------------
 
 
-class _FakeTransport:
+class _FakeTransport(OffChannel):
     def __init__(self, ident_mac):
+        super().__init__()
         self.ident_mac = ident_mac
 
 
@@ -59,8 +61,11 @@ class _FakeGatewayService:
     which responder set to return.
     """
 
-    def set_off_channel(self, transport, off):
-        self.off_channel = off
+    def return_to_channel(self, transport, rf_config):
+        ok = self.set_gateway_rf_config(rf_config, persist=False, transport=transport)["ok"]
+        if ok:
+            transport.back_on_channel()
+        return ok
 
     def __init__(self, *, query_result=None, switch_result=None,
                  fail_channel_ids=None):
@@ -109,7 +114,7 @@ class _FakeDiscoveryService:
 
     def discover_devices(self, *, group_filter=255, target_device=None,
                          add_to_group=-1, transport=None,
-                         first_answer_wait=None, on_wait=None):
+                         first_answer_wait=None, on_wait=None, stop=None):
         cfg = self._gw.last_set_cfg or {}
         freq = int(cfg.get("freq_hz", 0))
         responders = set(self._responders.get(freq, []))

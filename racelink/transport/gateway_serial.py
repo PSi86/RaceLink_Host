@@ -29,10 +29,12 @@ from .gateway_events import (
     GW_RF_PERSIST_NVS,
     GW_RF_VOLATILE,
     LP,
+    OFF_CHANNEL_TEXT,
     RF_CHANGE_REASON_NAME,
     TX_REJECT_REASON_NAME,
     TX_REJECT_UNKNOWN,
 )
+from .off_channel import OffChannel
 
 # P_RfConfig wire layout lives in racelink/protocol/packets.py as
 # RF_CONFIG_STRUCT (single source of truth shared with the LoRa-side
@@ -99,7 +101,9 @@ _TO_ALL = b"\xFF\xFF\xFF"
 class SendOutcome:
     """Outcome of a synchronous ``_send_m2n`` call.
 
-    ``code`` is one of ``"SUCCESS" | "REJECTED" | "TIMEOUT" | "USB_ERROR"``.
+    ``code`` is one of ``"SUCCESS" | "REJECTED" | "TIMEOUT" | "USB_ERROR" |
+    "OFF_CHANNEL"``. With ``OFF_CHANNEL`` nothing was sent, see
+    :mod:`racelink.transport.off_channel`.
     ``reason`` is populated for ``REJECTED`` only and carries the gateway's
     ``TX_REJECT_*`` byte; ``reason_name`` is the matching short label for
     log lines and operator-facing UI.
@@ -111,7 +115,7 @@ class SendOutcome:
     """
 
     ok: bool
-    code: str  # 'SUCCESS' | 'REJECTED' | 'TIMEOUT' | 'USB_ERROR'
+    code: str  # 'SUCCESS' | 'REJECTED' | 'TIMEOUT' | 'USB_ERROR' | 'OFF_CHANNEL'
     reason: int = 0
     detail: str = ""
 
@@ -140,8 +144,12 @@ class SendOutcome:
     def usb_error(cls, detail: str = "") -> "SendOutcome":
         return cls(False, "USB_ERROR", detail=detail)
 
+    @classmethod
+    def off_channel(cls) -> "SendOutcome":
+        return cls(False, "OFF_CHANNEL", detail=OFF_CHANNEL_TEXT)
 
-class GatewaySerialTransport:
+
+class GatewaySerialTransport(OffChannel):
     """
     Thin USB transport mirroring racelink_proto on Host<->Device.
 
@@ -153,6 +161,7 @@ class GatewaySerialTransport:
     """
 
     def __init__(self, port: str = None, baud: int = 921600, on_event=None):
+        super().__init__()
         self.port = port
         self.baud = baud
         self.ident_mac = None
@@ -620,6 +629,30 @@ class GatewaySerialTransport:
         *,
         timeout_s: float | None = None,
     ) -> SendOutcome:
+        """Send a message, unless its nodes cannot hear it (``OFF_CHANNEL``)."""
+        if len(recv3) != 3:
+            raise ValueError("recv3 must be 3 bytes")
+        if not self._begin_send(type_full & 0x7F):
+            return self._refuse(type_full, recv3)
+        try:
+            return self._transmit(type_full, recv3, body, timeout_s=timeout_s)
+        finally:
+            self._end_send()
+
+    def _refuse(self, type_full: int, recv3: bytes) -> SendOutcome:
+        outcome = SendOutcome.off_channel()
+        logger.warning("%s not sent (opc=0x%02X): %s", self._log_label(), type_full & 0x7F, outcome.detail)
+        self._emit_outcome(type_full, recv3, outcome)
+        return outcome
+
+    def _transmit(
+        self,
+        type_full: int,
+        recv3: bytes,
+        body: bytes = b"",
+        *,
+        timeout_s: float | None = None,
+    ) -> SendOutcome:
         """Synchronous send: writes the frame and blocks for the gateway's outcome.
 
         Returns a :class:`SendOutcome` whose ``code`` is ``SUCCESS`` (paired
@@ -637,9 +670,6 @@ class GatewaySerialTransport:
         Scenes typically have 1-10 actions; the trade buys a clean outcome
         contract without operator-noticeable latency.
         """
-        if len(recv3) != 3:
-            raise ValueError("recv3 must be 3 bytes")
-
         payload = bytes([type_full]) + recv3 + (body or b"")
         frame = bytes([0x00, len(payload)]) + payload
         wait_timeout = float(timeout_s if timeout_s is not None else SEND_OUTCOME_TIMEOUT_S)
@@ -759,6 +789,10 @@ class GatewaySerialTransport:
         # Surface every outcome through the TX listener fan-out so the SSE
         # bridge / scene runner / diagnostics can observe REJECTED reasons
         # and TIMEOUT incidents without intercepting the call return value.
+        self._emit_outcome(type_full, recv3, outcome)
+        return outcome
+
+    def _emit_outcome(self, type_full: int, recv3: bytes, outcome: SendOutcome) -> None:
         self._emit_tx({
             "type": "TX_OUTCOME",
             "type_full": type_full,
@@ -770,7 +804,6 @@ class GatewaySerialTransport:
             "reason_name": outcome.reason_name,
             "detail": outcome.detail,
         })
-        return outcome
 
     # ---- high-level send wrappers ----------------------------------------
 
@@ -862,6 +895,8 @@ class GatewaySerialTransport:
         # The time in it is the time of sending, or the effects of this network
         # would run behind those of the others.
         asked = time.monotonic()
+        if not self._wait_until_heard(int(LP.OPC_SYNC)):
+            return self._refuse(LP.make_type(LP.DIR_M2N, LP.OPC_SYNC), recv3)
         with self._tx_outcome_cv:
             self._wait_for_answers()
         ts24 = int(ts24) + int((time.monotonic() - asked) * 1000)

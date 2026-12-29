@@ -130,6 +130,8 @@ class FadeService:
             return "the gateway does not know fades yet, its firmware needs an update"
         if code == "TIMEOUT" or result.timed_out:
             return "the gateway did not answer, its firmware may be too old for fades"
+        if code == "OFF_CHANNEL":
+            return outcome.detail
         return getattr(outcome, "reason_name", "") or code or "error, see the log"
 
     def _transport(self, network_id: Optional[str]) -> Any:

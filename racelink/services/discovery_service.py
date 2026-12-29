@@ -52,7 +52,8 @@ class DiscoveryService:
 
     def discover_devices(self, *, group_filter=255, target_device=None,
                          add_to_group=-1, transport=None, rounds=1,
-                         first_answer_wait=None, on_wait=None, new_group_name=None) -> dict:
+                         first_answer_wait=None, on_wait=None, new_group_name=None,
+                         stop=None) -> dict:
         """Trigger an ``OPC_DEVICES`` broadcast and collect IDENTIFY_REPLYs.
 
         Transport selection:
@@ -92,18 +93,23 @@ class DiscoveryService:
 
         ``on_wait``: told what the search is waiting for, see
         :mod:`racelink.services.wait_report`.
+
+        ``stop``: asked all the time, also while waiting for answers. As soon
+        as it says True nothing more is asked or put into a group, and the
+        result has ``stopped``. A device that was already put into the group
+        but not told yet is told when it answers next.
         """
         def on_transport(t):
             return self._discover_on_transport(
-                t, group_filter, target_device, rounds, first_answer_wait, on_wait,
+                t, group_filter, target_device, rounds, first_answer_wait, on_wait, stop,
             )
 
         if transport is not None:
-            return self._discover(on_transport, target_device, add_to_group, transport, rounds, new_group_name)
+            return self._discover(on_transport, target_device, add_to_group, transport, rounds, new_group_name, stop)
         with self.gateway_service.hold_group_restores():
-            return self._discover(on_transport, target_device, add_to_group, None, rounds, new_group_name)
+            return self._discover(on_transport, target_device, add_to_group, None, rounds, new_group_name, stop)
 
-    def _discover(self, on_transport, target_device, add_to_group, transport, rounds, new_group_name) -> dict:
+    def _discover(self, on_transport, target_device, add_to_group, transport, rounds, new_group_name, stop) -> dict:
         # Resolve the transports to probe (see docstring).
         if transport is not None:
             transports = [transport]
@@ -135,6 +141,7 @@ class DiscoveryService:
             return {
                 "found": 0, "responders": set(), "answers": {}, "assigned_group": None,
                 "put_into": {}, "left_out": [], "created_groups": [], "problem": None,
+                "stopped": False,
             }
 
         # Probe each transport. A 1-element list runs inline (byte-identical
@@ -145,8 +152,10 @@ class DiscoveryService:
         responders: set[str] = set()
         answers: dict[str, int] = {}
         found = 0
+        stopped = False
         if len(transports) == 1:
             sub = on_transport(transports[0])
+            stopped = bool(sub.get("stopped"))
             responders |= set(sub.get("responders") or ())
             answers.update(sub.get("answers") or {})
             found += int(sub.get("found") or 0)
@@ -167,15 +176,17 @@ class DiscoveryService:
                 responders |= set(sub.get("responders") or ())
                 answers.update(sub.get("answers") or {})
                 found += int(sub.get("found") or 0)
+                stopped |= bool(sub.get("stopped"))
 
         assigned_group = int(add_to_group) if 0 < add_to_group < 255 else None
+        placed = self._put_into_groups(() if stopped else responders, assigned_group, new_group_name, stop)
         return {
             "found": found, "responders": responders, "answers": answers,
             "assigned_group": assigned_group,
-            **self._put_into_groups(responders, assigned_group, new_group_name),
+            **placed, "stopped": stopped or placed["stopped"],
         }
 
-    def _put_into_groups(self, addrs, group_id: Optional[int], new_group_name: Optional[str]) -> dict:
+    def _put_into_groups(self, addrs, group_id: Optional[int], new_group_name: Optional[str], stop=None) -> dict:
         """Put the devices that answered into a group and send them its number.
 
         A group is in one network, and its messages go out on the gateway of
@@ -187,14 +198,17 @@ class DiscoveryService:
         the first network an empty ``group_id`` if there is one.
 
         Returns ``put_into`` (``{mac: group}``), ``left_out`` (MACs),
-        ``created_groups`` and ``problem``, why a group could not be created.
+        ``created_groups``, ``problem``, why a group could not be created, and
+        ``stopped``, whether ``stop()`` has kept some from being told.
         """
         by_network: dict[Optional[str], list] = {}
         for addr in sorted(addrs):
             dev = self.controller.getDeviceFromAddress(addr)
             if dev is not None:
                 by_network.setdefault(getattr(dev, "network_id", None) or None, []).append(dev)
-        result: dict = {"put_into": {}, "left_out": [], "created_groups": [], "problem": None}
+        result: dict = {
+            "put_into": {}, "left_out": [], "created_groups": [], "problem": None, "stopped": False,
+        }
         if group_id is None and not new_group_name or not by_network:
             return result
 
@@ -230,7 +244,9 @@ class DiscoveryService:
             for dev in devices:
                 dev.move_to_group(targets[nid])
                 self.gateway_service.forget_group_restore(dev.addr)
-                self.controller.setNodeGroupId(dev)
+                result["stopped"] = result["stopped"] or bool(stop is not None and stop())
+                if not result["stopped"]:
+                    self.controller.setNodeGroupId(dev)
                 result["put_into"][dev.addr] = targets[nid]
             # First device(s) landing in a network-agnostic group stamp its
             # network (and thus RF/Ethernet kind); see
@@ -255,11 +271,12 @@ class DiscoveryService:
         return repository.list() if repository is not None else []
 
     def _discover_on_transport(self, transport, group_filter, target_device, rounds,
-                               first_answer_wait, on_wait) -> dict:
+                               first_answer_wait, on_wait, stop) -> dict:
         """Ask on a single transport, up to ``rounds`` times, until no further
         node answers."""
         answers: dict[str, int] = {}
         number = 1
+        stopped = False
 
         def report(heard=(), window_s=None, deadline=None, done=False):
             report_wait(
@@ -270,10 +287,14 @@ class DiscoveryService:
 
         first_s = first_answer_wait(transport) if first_answer_wait is not None else None
         for number in range(1, rounds + 1):
+            stopped = bool(stop is not None and stop())
+            if stopped:
+                break
             report()
-            heard = self._ask(
+            heard, stopped = self._ask(
                 transport, group_filter, target_device, first_s,
                 lambda events, window_s, deadline: report(self._reported_groups(events), window_s, deadline),
+                stop,
             )
             further = heard.keys() - answers.keys()
             answers.update(heard)
@@ -281,10 +302,10 @@ class DiscoveryService:
                 "search on %s, round %d: %d answered, %d of them for the first time",
                 getattr(transport, "ident_mac", "?"), number, len(heard), len(further),
             )
-            if not further:
+            if stopped or not further:
                 break
         report(done=True)
-        return {"found": len(answers), "responders": set(answers), "answers": answers}
+        return {"found": len(answers), "responders": set(answers), "answers": answers, "stopped": stopped}
 
     def _reported_groups(self, events) -> dict[str, int]:
         """``{mac: reported group}`` of the ``IDENTIFY_REPLY`` events."""
@@ -299,11 +320,12 @@ class DiscoveryService:
                 answers[mac.upper()] = int(ev.get("groupId") or 0) & 0xFF
         return answers
 
-    def _ask(self, transport, group_filter, target_device, first_s, on_window) -> dict[str, int]:
+    def _ask(self, transport, group_filter, target_device, first_s, on_window, stop) -> tuple[dict[str, int], bool]:
         """Send one ``OPC_DEVICES`` on a single transport and collect the
         IDENTIFY_REPLYs that arrive through it.
 
-        Returns ``{mac: reported group}``. The matcher is scoped to the
+        Returns ``{mac: reported group}`` and whether ``stop()`` has ended the
+        wait. The matcher is scoped to the
         transport's ``ident_mac`` so, under the multi-transport fan-out, each
         transport only counts the replies that came back on its own radio (the
         per-``gateway_id`` registry bucket).
@@ -343,11 +365,12 @@ class DiscoveryService:
             idle_timeout_s=rf_timing.COLLECT_IDLE_TIMEOUT_S,
             first_timeout_s=first_s,
             max_timeout_s=max(rf_timing.COLLECT_MAX_CEILING_S, first_s or 0.0),
+            stop=stop,
             on_window=on_window,
         )
-        replies, _reason = self.gateway_service.send_and_match(
+        replies, reason = self.gateway_service.send_and_match(
             lambda: transport.send_get_devices(recv3=recv3, group_id=group_id, flags=0),
             matcher,
             transport=transport,
         )
-        return self._reported_groups(replies)
+        return self._reported_groups(replies), reason == "stopped"

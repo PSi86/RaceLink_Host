@@ -73,15 +73,20 @@ class StatusService:
 
     # ---- public API -------------------------------------------------
 
-    def get_status(self, *, group_filter=255, target_device=None, on_wait=None) -> dict:
+    def get_status(self, *, group_filter=255, target_device=None, on_wait=None, stop=None) -> dict:
         """Poll device status. ``target_device`` selects a single-mac
         unicast path (routed via its bound transport); otherwise a
         broadcast OPC_STATUS fans out across every attached transport.
         Returns ``{"updated", "responders", "got_closed", "retried",
-        "retried_responders"}``.
+        "retried_responders", "stopped"}``.
 
         ``on_wait``: told what the broadcast is waiting for on each gateway,
-        see :mod:`racelink.services.wait_report`."""
+        see :mod:`racelink.services.wait_report`.
+
+        ``stop``: asked all the time while the broadcast waits. As soon as it
+        says True nobody is asked any more, and the result has ``stopped``.
+        A device that has not answered until then keeps its state: nobody
+        knows whether it would have."""
         self.gateway_service.install_transport_hooks()
 
         if target_device is not None:
@@ -105,6 +110,7 @@ class StatusService:
                 "got_closed": False,
                 "retried": 0,
                 "retried_responders": set(),
+                "stopped": False,
             }
 
         # Threaded fan-out: each transport gets its own thread doing
@@ -121,7 +127,7 @@ class StatusService:
         per_device_s = self.gateway_service.compute_collect_max_timeout(1) + 0.5
         fanout_results = broadcast_fanout(
             transports,
-            lambda t: self._get_status_broadcast_on_transport(t, group_filter, on_wait),
+            lambda t: self._get_status_broadcast_on_transport(t, group_filter, on_wait, stop),
             timeout_s=rf_timing.COLLECT_MAX_CEILING_S + 1.0 + most_devices * per_device_s,
             label="get_status_broadcast",
         )
@@ -130,6 +136,7 @@ class StatusService:
         aggregated_responders: set[str] = set()
         aggregated_retried = 0
         aggregated_retried_responders: set[str] = set()
+        stopped = False
         for r in fanout_results:
             sub = r.outcome if isinstance(r.outcome, dict) else None
             if sub is None:
@@ -143,6 +150,7 @@ class StatusService:
             aggregated_responders |= set(sub.get("responders") or ())
             aggregated_retried += int(sub.get("retried") or 0)
             aggregated_retried_responders |= set(sub.get("retried_responders") or ())
+            stopped |= bool(sub.get("stopped"))
 
         return {
             "updated": aggregated_updated,
@@ -150,6 +158,7 @@ class StatusService:
             "got_closed": True,
             "retried": aggregated_retried,
             "retried_responders": aggregated_retried_responders,
+            "stopped": stopped,
         }
 
     def refresh_network(self, transport, go_on=None) -> bool:
@@ -164,7 +173,9 @@ class StatusService:
         task waits for the question that is out, see :meth:`wait_for_refresh`,
         and no further one follows. The answers to both would drown each other.
         ``go_on()``: asked before every further question, for the same purpose.
+        A race that begins ends even the wait for the answers.
         """
+        race_active = getattr(self.controller, "race_active", None)
         heard: set[str] = set()
         for number in range(rf_timing.SEARCH_MAX_ROUNDS):
             expected = len(self._devices_on_transport(transport))
@@ -177,7 +188,10 @@ class StatusService:
                 # is seen here.
                 if self.controller.is_task_running() or (number and go_on and not go_on()):
                     return False
-                answered = self._get_status_broadcast_on_transport(transport, 255)["responders"]
+                reply = self._get_status_broadcast_on_transport(transport, 255, stop=race_active)
+                if reply["stopped"]:
+                    return False
+                answered = reply["responders"]
             finally:
                 with self._refresh_changed:
                     self._refreshing -= 1
@@ -221,7 +235,7 @@ class StatusService:
                 out.append(dev)
         return out
 
-    def _get_status_broadcast_on_transport(self, transport, group_filter, on_wait=None) -> dict:
+    def _get_status_broadcast_on_transport(self, transport, group_filter, on_wait=None, stop=None) -> dict:
         """Broadcast OPC_STATUS on a single transport; collect + mark
         offline only for devices bound to THAT transport. The matcher
         is scoped to the transport's ``ident_mac`` so replies leaking
@@ -231,9 +245,9 @@ class StatusService:
         A node that answers and has missed a change of its group gets it
         when the listening is over."""
         with self.gateway_service.hold_group_restores(getattr(transport, "ident_mac", None)):
-            return self._poll_transport(transport, group_filter, on_wait)
+            return self._poll_transport(transport, group_filter, on_wait, stop)
 
-    def _poll_transport(self, transport, group_filter, on_wait) -> dict:
+    def _poll_transport(self, transport, group_filter, on_wait, stop) -> dict:
         recv3 = b"\xFF\xFF\xFF"
         group_id = int(group_filter) & 0xFF
         transport_ident = getattr(transport, "ident_mac", None)
@@ -283,9 +297,10 @@ class StatusService:
             expected_count=expected_count if expected_count > 0 else 2**31,
             idle_timeout_s=rf_timing.COLLECT_IDLE_TIMEOUT_S,
             max_timeout_s=max_timeout_s,
+            stop=stop,
             on_window=lambda got, window_s, deadline: report(1, _responders(got), window_s, deadline),
         )
-        replies, _reason = self.gateway_service.send_and_match(
+        replies, reason = self.gateway_service.send_and_match(
             lambda: transport.send_get_status(recv3=recv3, group_id=group_id, flags=0),
             matcher,
             transport=transport,
@@ -293,6 +308,7 @@ class StatusService:
 
         responders = _responders(replies)
         updated = len(replies)
+        stopped = reason == "stopped"
 
         # Per-device retry for previously-online targets that missed
         # this transport's broadcast — unicast through the device's
@@ -312,6 +328,9 @@ class StatusService:
                     continue
                 missing.append(dev)
             for dev in missing:
+                stopped = stopped or bool(stop is not None and stop())
+                if stopped:
+                    break
                 try:
                     sub = self._get_status_unicast(
                         dev, lambda _got, window_s, deadline: report(2, responders, window_s, deadline),
@@ -334,8 +353,8 @@ class StatusService:
 
         # mark_offline only for THIS transport's devices that didn't
         # answer (broadcast or retry). Other transports handle their
-        # own devices.
-        for dev in snapshot_targets:
+        # own devices. Nobody knows that yet if the question was cut short.
+        for dev in () if stopped else snapshot_targets:
             try:
                 mac = (dev.addr or "").upper()
                 if not mac:
@@ -355,6 +374,7 @@ class StatusService:
             "got_closed": True,
             "retried": retried,
             "retried_responders": retried_responders,
+            "stopped": stopped,
         }
 
     # ---- unicast ----------------------------------------------------

@@ -35,7 +35,9 @@ class HostUiNotifier(Protocol):
     """Optional UI surface exposed as ``hostapi.ui``.
 
     ``message_notify`` is used for one-shot toast messages; ``broadcast_ui``
-    triggers a panel refresh. Hosts without a UI layer should omit this
+    triggers a panel refresh. A host may also have ``message_alert``, for a
+    message that stays until it is closed; without it ``message_notify`` is
+    used. Hosts without a UI layer should omit this
     attribute entirely rather than providing stub no-ops, so callers can
     detect the absence via ``getattr``.
     """

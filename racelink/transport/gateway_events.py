@@ -113,6 +113,10 @@ TX_REJECT_REASON_NAME = {
     TX_REJECT_UNKNOWN:   "unknown",
 }
 
+#: Why the host itself has kept a message back, for the operator. See
+#: ``off_channel.py``.
+OFF_CHANNEL_TEXT = "the gateway is on another channel at the moment"
+
 
 # Host -> Gateway USB-only commands (NOT LoRa opcodes). Sent as the TYPE
 # byte in [0x00][LEN][TYPE][DATA]. GW_CMD_STATE_REQUEST is the new (Batch B)

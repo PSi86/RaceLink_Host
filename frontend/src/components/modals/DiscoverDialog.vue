@@ -276,9 +276,12 @@ function close() {
 
       <!-- ===== Result ===== -->
       <form v-else class="grid gap-4 text-sm" @submit.prevent="onApply">
+        <p v-if="result.stopped" class="text-amber-400" role="status">
+          The search was stopped because a race has begun. More devices may be in range.
+        </p>
         <p v-if="rows.length === 0">
           No device answered.
-          <template v-if="result.discoveryGroup === 0">
+          <template v-if="result.discoveryGroup === 0 && !result.stopped">
             Only devices without a group answer this search, so this is normal when all devices have theirs. Search in
             "All groups" to see every device in range.
           </template>

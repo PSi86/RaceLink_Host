@@ -40,13 +40,15 @@ from __future__ import annotations
 
 import logging
 import time
-from typing import Iterable, Optional
+from typing import Callable, Iterable, Optional
 
 from ..domain.rf_channels import (
     channel_rf_config,
     list_channels,
     list_retired_channels,
 )
+from .gateway_service import NOT_BACK_ON_CHANNEL
+from .pending_requests import STOP_POLL_S
 from .rf_migration_service import _rf_equal
 
 logger = logging.getLogger(__name__)
@@ -98,6 +100,7 @@ class ChannelScanService:
         identify_dwell_s: float = DEFAULT_DWELL_S,
         progress_cb=None,
         on_wait=None,
+        stop: Callable[[], bool] = lambda: False,
     ) -> dict:
         """Scan ``channel_ids`` on the gateway identified by
         ``gateway_id`` (its ``ident_mac``).
@@ -133,6 +136,7 @@ class ChannelScanService:
                     "known_count": int,
                     "unknown_count": int,
                 },
+                "stopped": bool,      # ``stop()`` has ended the scan early
                 "error": str | None,
             }
 
@@ -143,6 +147,11 @@ class ChannelScanService:
         ``identify_dwell_s`` is held between ``MIN_DWELL_S`` and
         ``MAX_DWELL_S``. ``on_wait`` is told what the scan is waiting for on
         the current channel, see :meth:`DiscoveryService.discover_devices`.
+
+        ``stop`` is asked all the time. As soon as it says True the gateway
+        goes back to its channel, which takes about a second. Until then the
+        messages to its network wait. Without ``stop()`` they are refused while
+        the gateway is on another channel.
         """
         identify_dwell_s = min(max(float(identify_dwell_s), MIN_DWELL_S), MAX_DWELL_S)
         result: dict = {
@@ -159,6 +168,7 @@ class ChannelScanService:
                 "known_count": 0,
                 "unknown_count": 0,
             },
+            "stopped": False,
             "error": None,
         }
 
@@ -222,6 +232,9 @@ class ChannelScanService:
         total = len(steps)
         try:
             for idx, (ch_id, ch_name, ch_cfg, retired) in enumerate(steps):
+                if result["stopped"] or stop():
+                    result["stopped"] = True
+                    break
                 self._emit_progress(
                     progress_cb, stage="switch",
                     index=idx, total=total, channel_id=ch_id, name=ch_name,
@@ -240,7 +253,9 @@ class ChannelScanService:
                 }
                 result["channels_result"].append(ch_row)
 
-                gw_service.set_off_channel(transport, not _rf_equal(ch_cfg, original_rf))
+                own = _rf_equal(ch_cfg, original_rf)
+                if not own:
+                    transport.leave_channel(returning=stop)
                 switch = gw_service.set_gateway_rf_config(
                     ch_cfg, persist=False, transport=transport,
                 )
@@ -250,9 +265,14 @@ class ChannelScanService:
                         f"{switch.get('reason_name') or switch.get('error')}"
                     )
                     continue
+                if own:
+                    transport.back_on_channel()
 
                 # Modem re-tune settle.
-                time.sleep(_SETTLE_S)
+                for _ in range(round(_SETTLE_S / STOP_POLL_S)):
+                    if stop():
+                        break
+                    time.sleep(STOP_POLL_S)
 
                 self._emit_progress(
                     progress_cb, stage="dwell",
@@ -267,6 +287,7 @@ class ChannelScanService:
                         transport=transport,
                         first_answer_wait=lambda _transport: identify_dwell_s,
                         on_wait=on_wait,
+                        stop=stop,
                     )
                 except Exception:
                     logger.exception(
@@ -274,6 +295,8 @@ class ChannelScanService:
                         "ch%s (%s)", ch_id, ch_name,
                     )
                     disc = {"responders": set()}
+                if disc.get("stopped"):
+                    result["stopped"] = True
                 responders_raw = disc.get("responders") or set()
 
                 # Defensive normalisation: the discovery service
@@ -286,6 +309,8 @@ class ChannelScanService:
                     if isinstance(m, (str, bytes, bytearray))
                 })
                 ch_row["responders"] = responders
+                if result["stopped"]:
+                    ch_row["error"] = "not finished"
 
                 for mac in responders:
                     if len(mac) != 12:
@@ -321,24 +346,10 @@ class ChannelScanService:
                     known_by_mac.setdefault(mac, known_entry)
                     ch_row["known"].append(known_entry)
         finally:
-            # Always attempt to restore the original config, even if the
-            # scan raised mid-channel. If THIS fails the gateway is
-            # left on whatever channel the last iteration set it to —
-            # the operator's WebUI will see the channel mismatch via
-            # the bind service's regular re-evaluate path on the next
-            # connect/reconnect.
+            # Always back to the original config, even if the scan raised
+            # mid-channel.
             self._emit_progress(progress_cb, stage="restore", index=total, total=total)
-            try:
-                gw_service.set_gateway_rf_config(
-                    original_rf, persist=False, transport=transport,
-                )
-                gw_service.set_off_channel(transport, False)
-            except Exception:
-                logger.exception(
-                    "ChannelScanService: failed to restore original "
-                    "RF config on %s",
-                    getattr(transport, "ident_mac", "?"),
-                )
+            returned = gw_service.return_to_channel(transport, original_rf)
 
         # ---- Aggregate results ---------------------------------------
         result["all_known"] = list(known_by_mac.values())
@@ -347,7 +358,7 @@ class ChannelScanService:
             len(c["responders"]) for c in result["channels_result"]
         )
         result["summary"] = {
-            "channels": total,
+            "channels": len(result["channels_result"]),
             "responders_total": responders_total,
             "known_count": len(known_by_mac),
             "unknown_count": len(unknown_by_mac),
@@ -362,7 +373,9 @@ class ChannelScanService:
                 logger.exception(
                     "ChannelScanService: save_to_db raised after scan",
                 )
-        result["ok"] = True
+        if not returned:
+            result["error"] = NOT_BACK_ON_CHANNEL
+        result["ok"] = returned
         return result
 
     # ---- internals ----------------------------------------------------

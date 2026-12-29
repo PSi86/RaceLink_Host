@@ -169,7 +169,7 @@ class FetchTests(TwoGateways):
         result = self.fetch()
         self.assertIn("rejected_range", result["error"])
         self.assertEqual(self.b._rf_config["freq_hz"], START["freq_hz"])
-        self.assertEqual(self.host.gateway_service._off_channel, set())
+        self.assertFalse(self.b.is_off_channel)
 
 
 class GatewayFollowsTests(TwoGateways):

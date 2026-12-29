@@ -51,6 +51,9 @@ logger = logging.getLogger(__name__)
 RESP_ACK = 1
 RESP_SPECIFIC = 2
 
+#: How often a wait looks whether it is to end early, see ``PendingMatcher.stop``.
+STOP_POLL_S = 0.1
+
 
 @dataclass
 class PendingMatcher:
@@ -85,6 +88,8 @@ class PendingMatcher:
       nothing at all has arrived by then. ``None`` = no earlier.
     * ``max_timeout_s`` — hard ceiling, counted from the end of sending
       (``wait(on_send_complete=...)``). Always applies.
+    * ``stop`` — asked every ``STOP_POLL_S`` while waiting; the wait ends as
+      soon as it says True. Runs in the waiting thread, without any lock.
     * ``on_window`` — called as ``(collected, window_s, deadline)`` when the
       wait starts and after every match: the wait ends at ``deadline``
       (monotonic time) unless something arrives before. Runs in the waiting
@@ -119,6 +124,7 @@ class PendingMatcher:
     idle_timeout_s: float = 0.0
     first_timeout_s: Optional[float] = None
     max_timeout_s: float = 1.0
+    stop: Optional[Callable[[], bool]] = None
     on_window: Optional[Callable[[list[dict], float, float], None]] = None
 
     # --- state (registry-managed) ---
@@ -207,7 +213,8 @@ class PendingMatcher:
 
         Returns the termination reason: ``"count"`` (expected reached),
         ``"idle"`` (silence after first match), ``"max_timeout"`` (ceiling
-        with at least one match), ``"no_reply"`` (nothing arrived in time).
+        with at least one match), ``"no_reply"`` (nothing arrived in time),
+        ``"stopped"`` (``stop()`` said so).
 
         ``on_send_complete`` is the monotonic-time anchor for the hard
         ceiling and the silence, taken right after the send. If ``None``, the
@@ -218,6 +225,8 @@ class PendingMatcher:
 
         reported = -1
         while True:
+            if self.stop is not None and self.stop():
+                return "stopped"
             with self._cond:
                 if self.done:
                     return "count"
@@ -228,7 +237,8 @@ class PendingMatcher:
                         return "no_reply"
                     return "max_timeout" if now >= hard_deadline else "idle"
                 if self.on_window is None or reported == len(self.collected):
-                    self._cond.wait(timeout=deadline - now)
+                    left = deadline - now
+                    self._cond.wait(timeout=left if self.stop is None else min(left, STOP_POLL_S))
                     continue
                 collected = list(self.collected)
             reported = len(collected)

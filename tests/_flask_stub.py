@@ -92,6 +92,9 @@ def install_flask() -> types.ModuleType:
                 return fn
             return _decorator
 
+        def before_request(self, fn):
+            return fn
+
     flask.Flask = Flask
     flask.Blueprint = Blueprint
     flask.templating = types.SimpleNamespace(
