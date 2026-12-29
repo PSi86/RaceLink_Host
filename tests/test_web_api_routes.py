@@ -1873,6 +1873,53 @@ class NetworkCreateRouteTests(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------
+# Channels that are no longer offered
+# ---------------------------------------------------------------------
+
+class RetiredChannelRouteTests(unittest.TestCase):
+
+    _OLD = {"freq_hz": 868_700_000, "bw_khz_x10": 1250, "sf": 7, "cr_den": 5,
+            "sync_word": 0x12, "tx_power_dbm": 14, "preamble": 8}
+
+    def setUp(self):
+        self.api_module = _import_api_module()
+        self.api_module.jsonify = lambda payload: payload
+        self._flask_request = sys.modules["flask"].request
+        self._flask_request.get_json = lambda silent=True: {}
+        self.bp = _FakeBlueprint()
+        self.ctx = _NetworkCreateContext()
+        self.ctx.sse = None
+        self.api_module.register_api_routes(self.bp, self.ctx)
+
+    def _add(self, **kwargs):
+        from racelink.domain.models import RL_Network
+        net = RL_Network(**kwargs)
+        self.ctx.nets.append(net)
+        return net
+
+    def test_network_list_marks_a_network_on_a_retired_channel(self):
+        from racelink.domain.rf_channels import channel_rf_config
+        self._add(id="old", rf_config=dict(self._OLD))
+        self._add(id="new", channel_id=3, rf_config=channel_rf_config("EU868", 3))
+        self._add(id="lan", kind="ethernet", eth_config={"node_port": 5078})
+        rows = self.bp.routes[("/api/networks", ("GET",))]()["networks"]
+        self.assertEqual({r["id"]: r["retired_channel"] for r in rows},
+                         {"old": True, "new": False, "lan": False})
+
+    def test_channel_table_lists_the_retired_ones_separately(self):
+        result = self.bp.routes[("/api/channels", ("GET",))]()
+        self.assertEqual([c["id"] for c in result["regions"]["EU868"]], [1, 2, 3, 4, 5])
+        self.assertEqual([c["freq_hz"] for c in result["retired"]["EU868"]],
+                         [868_700_000, 869_200_000, 869_700_000])
+
+    def test_a_network_on_an_old_frequency_occupies_the_new_neighbour(self):
+        self._add(id="old", name="Old", rf_config=dict(self._OLD, freq_hz=869_700_000))
+        rows = self.bp.routes[("/api/channels", ("GET",))]()["regions"]["EU868"]
+        self.assertEqual({r["id"]: [o["id"] for o in r["occupied_by"]] for r in rows},
+                         {1: [], 2: [], 3: [], 4: [], 5: ["old"]})
+
+
+# ---------------------------------------------------------------------
 # Ethernet transport presents as a "gateway" (Ethernet PoC follow-up)
 # ---------------------------------------------------------------------
 

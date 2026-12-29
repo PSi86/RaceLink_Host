@@ -62,6 +62,7 @@ from ..domain.network_boundary import (
     NetworkBoundaryViolation,
     validate_network_kind_match,
 )
+from ..domain.rf_channels import refresh_channel_id
 
 logger = logging.getLogger(__name__)
 
@@ -328,6 +329,7 @@ class RfMigrationService:
         # reboot wait so a host crash mid-migration still produces a
         # consistent next-boot view.
         network.rf_config = dict(target)
+        refresh_channel_id(network)
         self._persist_quietly(f"migration on {network_id}")
 
         # ---- Wait for the gateway to come back ------------------------

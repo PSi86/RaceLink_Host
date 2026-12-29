@@ -19,6 +19,7 @@ from racelink.domain import (
     reclaim_numbers,
     state_scope,
 )
+from racelink.domain.rf_channels import refresh_channel_id
 from racelink.services import (
     ConfigService,
     ControlService,
@@ -829,7 +830,7 @@ class RaceLink_Host:
             if not isinstance(net, dict):
                 continue
             try:
-                loaded_networks.append(RL_Network(
+                network = RL_Network(
                     id=net.get("id"),
                     name=str(net.get("name") or "Default"),
                     kind=net.get("kind"),
@@ -839,7 +840,16 @@ class RaceLink_Host:
                     rf_config=net.get("rf_config"),
                     eth_config=net.get("eth_config"),
                     created_ts=net.get("created_ts"),
-                ))
+                )
+                # The state may come from a version with another channel table.
+                if refresh_channel_id(network):
+                    logger.info(
+                        "RaceLink: network %r keeps its frequency of %.3f MHz; "
+                        "channel number %s -> %s",
+                        network.name, network.rf_config.get("freq_hz", 0) / 1e6,
+                        net.get("channel_id"), network.channel_id,
+                    )
+                loaded_networks.append(network)
             except Exception:
                 logger.exception("RL: failed to load network entry from DB: %r", net)
                 continue
