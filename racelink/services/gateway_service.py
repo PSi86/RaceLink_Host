@@ -249,11 +249,9 @@ class GatewayService:
         t_start = time.monotonic()
         try:
             send_fn()
-            # Hard ceiling counts from when send_fn returned — we anchor
-            # on registered_ts which is set in ``PendingMatcher.__init__``
-            # just before ``register``. Slight
-            # drift (≤ ms) is irrelevant.
-            reason = matcher.wait(on_send_complete=t_start)
+            # From here, not from ``t_start``: sending waits until the
+            # gateway is free, and that is no time the node had to answer.
+            reason = matcher.wait(on_send_complete=time.monotonic())
         finally:
             registry.cancel(matcher)
         logger.debug(
@@ -308,7 +306,8 @@ class GatewayService:
                         "send_broadcast_and_match: send_factory raised for transport %r",
                         getattr(t, "ident_mac", "?"),
                     )
-            reason = matcher.wait(on_send_complete=t_start)
+            # Counted from the last gateway, see ``send_and_match``.
+            reason = matcher.wait(on_send_complete=time.monotonic())
         finally:
             registry.cancel(matcher)
         logger.debug(

@@ -83,8 +83,8 @@ class PendingMatcher:
       unicast semantics).
     * ``first_timeout_s`` — gives up earlier than ``max_timeout_s`` when
       nothing at all has arrived by then. ``None`` = no earlier.
-    * ``max_timeout_s`` — hard ceiling from the moment the matcher is
-      registered. Always applies.
+    * ``max_timeout_s`` — hard ceiling, counted from the end of sending
+      (``wait(on_send_complete=...)``). Always applies.
     * ``on_window`` — called as ``(collected, window_s, deadline)`` when the
       wait starts and after every match: the wait ends at ``deadline``
       (monotonic time) unless something arrives before. Runs in the waiting
@@ -197,7 +197,8 @@ class PendingMatcher:
             if self.first_timeout_s is not None:
                 deadline = min(deadline, anchor + float(self.first_timeout_s))
         elif self.idle_timeout_s > 0.0:
-            start = self.last_match_ts
+            # An answer can come before the last gateway has sent.
+            start = max(self.last_match_ts, anchor)
             deadline = min(deadline, start + float(self.idle_timeout_s))
         return start, deadline
 
@@ -209,10 +210,8 @@ class PendingMatcher:
         with at least one match), ``"no_reply"`` (nothing arrived in time).
 
         ``on_send_complete`` is the monotonic-time anchor for the hard
-        ceiling. If ``None``, the matcher's ``registered_ts`` is used. Callers
-        that want the hard ceiling to start counting only after their
-        ``send_fn`` returned should pass ``time.monotonic()`` taken right
-        after the send.
+        ceiling and the silence, taken right after the send. If ``None``, the
+        matcher's ``registered_ts`` is used.
         """
         t_anchor = on_send_complete if on_send_complete is not None else self.registered_ts
         hard_deadline = t_anchor + float(self.max_timeout_s)
