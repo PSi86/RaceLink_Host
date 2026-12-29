@@ -232,6 +232,36 @@ class CaseBMigrateTests(unittest.TestCase):
         self.assertIn("pushed", statuses.values())
         self.assertIn("push_failed", statuses.values())
 
+    def test_nodes_that_answer_on_the_new_channel_count_as_moved(self):
+        # Neither ACK arrived. One node reports back without a group, the
+        # other has its group already and answers a direct question only.
+        devs = [_make_device("AABBCCDDEEFF"), _make_device("112233445566")]
+        controller = FakeController(
+            devices=devs,
+            discovery=FakeDiscoveryService([
+                {"AABBCCDDEEFF", "112233445566"},
+                {"112233445566"},
+            ]),
+        )
+        gateway = controller.gateway_service
+        gateway.next_set_node_result = {"ok": False, "error": "timeout"}
+        gateway.query_node_rf_config = lambda mac, **_kw: {"ok": mac == "AABBCCDDEEFF"}
+
+        import racelink.services.onboarding_service as mod
+        original_wait = mod._REBOOT_WAIT_S
+        mod._REBOOT_WAIT_S = 0.0
+        try:
+            result = OnboardingService(controller).case_b_migrate(
+                old_rf_config=_OLD_CFG, new_rf_config=_NEW_CFG,
+            )
+        finally:
+            mod._REBOOT_WAIT_S = original_wait
+
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["summary"]["pushed_ok"], 2)
+        self.assertEqual(result["summary"]["pushed_fail"], 0)
+        self.assertEqual(result["stranded"], [])
+
     def test_volatile_switch_failure_aborts_early(self):
         devs = [_make_device("AABBCCDDEEFF")]
         controller = FakeController(devices=devs)

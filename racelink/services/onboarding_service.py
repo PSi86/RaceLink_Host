@@ -40,6 +40,7 @@ import time
 from typing import Iterable, Optional
 
 from ..transport.framing import mac_last3_from_hex
+from .rf_migration_service import ack_missing, count_as_moved, devices_on_channel
 
 logger = logging.getLogger(__name__)
 
@@ -284,21 +285,22 @@ class OnboardingService:
         self._emit_progress(progress_cb, stage="wait-reboot", index=4, total=5)
         result["stage"] = "wait-reboot"
         time.sleep(_REBOOT_WAIT_S)
-        try:
-            recheck = self.discovery_service.discover_devices(group_filter=0)
-            seen_after = {
-                str(m).upper() for m in (recheck.get("responders") or ()) if str(m)
-            }
-        except Exception:
-            logger.exception("onboarding case_b: post-reboot discover_devices raised")
-            seen_after = set()
+        seen_after = devices_on_channel(
+            self.controller,
+            [
+                e["mac"] for e in result["per_device"]
+                if e["status"] == "pushed" or ack_missing(e)
+            ],
+        )
 
         # Anything we pushed that didn't come back on the new channel
         # is stranded. Don't re-flag MACs already in stranded[].
         already_stranded = set(result["stranded"])
         for entry in result["per_device"]:
             mac = entry["mac"]
-            if entry["status"] == "pushed" and mac not in seen_after and mac not in already_stranded:
+            if mac in seen_after:
+                count_as_moved(entry, result["summary"])
+            elif entry["status"] == "pushed" and mac not in already_stranded:
                 result["stranded"].append(mac)
                 entry["status"] = "stranded"
 

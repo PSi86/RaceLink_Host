@@ -10,7 +10,9 @@ Where Case B operates on the single attached gateway, this service:
   * filters devices by ``RL_Device.network_id`` so foreign-network
     devices are never touched,
   * skips devices whose ``last_known_rf_config`` already matches
-    the target (no churn for already-on-target nodes),
+    the target (no churn for already-on-target nodes), except
+    online ones while the gateway is on other settings: they answer
+    on the gateway's channel, so the stored value must be stale,
   * uses :meth:`GatewayService.set_node_rf_config(transport=...)` so
     Stage-3 Part-C's gateway_id-required matcher contract is
     satisfied without bouncing the operator-visible bind state.
@@ -30,10 +32,13 @@ Phases (per the plan):
      target, persist=True)`` writes NVS and reboots the gateway.
      The host's existing reconnect machinery re-opens the USB
      device on the new settings.
-  4. **Phase 3 — Verification** — discovery on the (now-new)
-     channel; every device that pushed-OK but doesn't reply is
-     marked ``stranded`` (Channel-Scan from Stage 3 Part F is the
-     recovery). Successfully verified devices have their
+  4. **Phase 3 — Verification** — ask on the (now-new) channel who
+     is there (:func:`devices_on_channel`). Whoever answers has
+     moved, also if its ACK never arrived: node firmware up to
+     0.1.14 restarts before the ACK is on the air. A device that
+     pushed-OK but doesn't answer is marked ``stranded``
+     (Channel-Scan from Stage 3 Part F is the recovery).
+     Successfully verified devices have their
      ``last_known_rf_config`` updated.
 
 Bind-service integration: after Phase 2 the engine calls
@@ -71,6 +76,11 @@ logger = logging.getLogger(__name__)
 # USB-CDC enumeration on the gateway's ESP32-S3 takes ~2-3 s; 4 s is a
 # safe upper bound.
 _REBOOT_WAIT_S = 4.0
+
+# How often to look for nodes that have not answered on the new channel. A
+# restarted node reacts to nothing but the discovery broadcast until it has a
+# group, so one lost packet would make it look lost (bench, 2026-12-28: 1 of 8).
+_SEARCH_ROUNDS = 3
 
 
 # P_RfConfig wire-format fields. The migration engine only considers
@@ -110,6 +120,53 @@ def _rf_equal(a: Optional[dict], b: Optional[dict]) -> bool:
     if na is None or nb is None:
         return False
     return all(na[f] == nb[f] for f in _RF_FIELDS)
+
+
+def devices_on_channel(controller, macs: Iterable[str], transport=None) -> set[str]:
+    """Return those of ``macs`` that answer on the gateway's current channel.
+
+    A restarted node has no group and answers a discovery for group 0. A node
+    that announced itself earlier already has its group back and ignores that
+    discovery; it is asked directly. Both are repeated while a node is missing.
+    The discovery also runs for an empty ``macs``: it brings back nodes that
+    waited on this channel.
+    """
+    missing = {str(m or "").strip().upper() for m in macs}
+    missing.discard("")
+    heard: set[str] = set()
+    # One gateway only: an answer through another one proves nothing.
+    kwargs = {} if transport is None else {"transport": transport}
+    for _ in range(_SEARCH_ROUNDS):
+        try:
+            reply = controller.discovery_service.discover_devices(group_filter=0, **kwargs)
+            heard |= missing & {str(m).strip().upper() for m in reply.get("responders") or ()}
+        except Exception:
+            logger.exception("devices_on_channel: discover_devices raised")
+        for mac in sorted(missing - heard):
+            try:
+                if controller.gateway_service.query_node_rf_config(mac, attempts=1).get("ok"):
+                    heard.add(mac)
+            except Exception:
+                logger.exception("devices_on_channel: query_node_rf_config raised for %s", mac)
+        missing -= heard
+        if not missing:
+            break
+    return heard
+
+
+def ack_missing(entry: dict) -> bool:
+    """True if a push went unanswered, so that the node may have moved."""
+    return entry.get("status") == "push_failed" and entry.get("error") == "timeout"
+
+
+def count_as_moved(entry: dict, summary: dict) -> None:
+    """Turn an unanswered push into a done one: the node answered afterwards."""
+    if ack_missing(entry):
+        entry.pop("ack_status", None)
+        entry.pop("error", None)
+        entry["status"] = "pushed"
+        summary["pushed_fail"] -= 1
+        summary["pushed_ok"] += 1
 
 
 class RfMigrationService:
@@ -242,14 +299,21 @@ class RfMigrationService:
         push_set: list = []
         skipped_already_target: list[str] = []
         skipped_offline: list[str] = []
+        gateway_on_target = _rf_equal(self._gateway_rf_config(ident_mac), target)
         for dev in network_devices:
             mac = str(getattr(dev, "addr", "") or "").upper()
             if not mac:
                 continue
-            if _rf_equal(getattr(dev, "last_known_rf_config", None), target):
+            online = bool(getattr(dev, "link_online", False))
+            # An online device answers on the gateway's channel. While that is
+            # not the target, a stored value that says so is stale, and
+            # skipping the device would leave it behind.
+            if (gateway_on_target or not online) and _rf_equal(
+                getattr(dev, "last_known_rf_config", None), target
+            ):
                 skipped_already_target.append(mac)
                 continue
-            if not force_offline and not bool(getattr(dev, "link_online", False)):
+            if not force_offline and not online:
                 skipped_offline.append(mac)
                 continue
             push_set.append(dev)
@@ -344,24 +408,21 @@ class RfMigrationService:
             progress_cb, stage="verification",
             index=2 + len(push_set), total=3 + len(push_set),
         )
-        seen_after: set[str] = set()
-        try:
-            recheck = self.discovery_service.discover_devices(group_filter=0)
-            for mac in recheck.get("responders") or ():
-                m = str(mac).strip().upper()
-                if len(m) == 12:
-                    seen_after.add(m)
-        except Exception:
-            logger.exception(
-                "RfMigrationService: post-reboot discover_devices raised",
-            )
+        # A re-enumerated USB gateway comes back as a new transport object.
+        heard = devices_on_channel(
+            self.controller,
+            [
+                e["mac"] for e in result["per_device"]
+                if e["status"] == "pushed" or ack_missing(e)
+            ],
+            self.controller.transport_for_network(network_id) or transport,
+        )
 
         verified: list[str] = []
         for entry in result["per_device"]:
             mac = entry["mac"]
-            if entry["status"] != "pushed":
-                continue
-            if mac in seen_after:
+            if mac in heard:
+                count_as_moved(entry, result["summary"])
                 entry["status"] = "verified"
                 verified.append(mac)
                 # Update the device's last_known_rf_config so the next
@@ -378,7 +439,7 @@ class RfMigrationService:
                             "RfMigrationService: could not stamp last_known_rf_config on %s",
                             mac, exc_info=True,
                         )
-            else:
+            elif entry["status"] == "pushed":
                 entry["status"] = "stranded"
                 result["stranded"].append(mac)
         result["summary"]["verified"] = verified
@@ -638,14 +699,9 @@ class RfMigrationService:
                 per_device.append({"mac": mac, "status": "pushed"})
                 result["summary"]["pushed_ok"] += 1
             else:
-                # ACK-timeout is the expected post-reboot symptom (node
-                # restarts faster than the LoRa TX queue can drain the
-                # ACK on its way out). The metadata flip above already
-                # set us up correctly; we only mark the device as
-                # ``stranded`` for the operator-facing summary. The
-                # automatic IDENTIFY → SET_GROUP path on the TARGET
-                # gateway resolves the stranded state without operator
-                # action.
+                # An ACK timeout does not mean that the node stayed: node
+                # firmware up to 0.1.14 restarts before the ACK is on the
+                # air. The check after the loop asks on the target channel.
                 per_device.append({
                     "mac": mac,
                     "status": "push_failed",
@@ -653,7 +709,24 @@ class RfMigrationService:
                     "error": push_result.get("error"),
                 })
                 result["summary"]["pushed_fail"] += 1
-                result["stranded"].append(mac)
+
+        # ---- Look for nodes whose ACK is missing --------------------
+        unanswered = [e["mac"] for e in per_device if ack_missing(e)]
+        target_transport = self.controller.transport_for_network(target_network_id)
+        if unanswered and target_transport is not None:
+            self._emit_progress(
+                progress_cb, stage="verification",
+                index=len(push_set) + len(offline_set),
+                total=len(push_set) + len(offline_set),
+            )
+            time.sleep(_REBOOT_WAIT_S)
+            heard = devices_on_channel(self.controller, unanswered, target_transport)
+            for entry in per_device:
+                if entry["mac"] in heard:
+                    count_as_moved(entry, result["summary"])
+        result["stranded"] = [
+            e["mac"] for e in per_device if e["status"] == "push_failed"
+        ]
 
         # ---- Persist + done ---------------------------------------
         if result["summary"]["metadata_flipped"] > 0:
@@ -889,6 +962,11 @@ class RfMigrationService:
                 )
 
     # ---- internals ----------------------------------------------------
+
+    def _gateway_rf_config(self, ident_mac: Optional[str]) -> Optional[dict]:
+        """Return the settings the gateway last reported, None if unknown."""
+        record = self.bind_service.get(ident_mac) if self.bind_service and ident_mac else None
+        return getattr(record, "rf_config_actual", None)
 
     def _state_lock(self):
         """Return the state-repository mutation lock as a context

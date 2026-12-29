@@ -1358,6 +1358,7 @@ class GatewayService:
         mac: str,
         *,
         timeout_s: Optional[float] = None,
+        attempts: Optional[int] = None,
     ) -> dict:
         """Read back a node's currently active P_RfConfig over LoRa.
 
@@ -1404,6 +1405,7 @@ class GatewayService:
             recv3,
             LP.OPC_GET_RF_CONFIG,
             _send,
+            attempts=attempts,
             per_attempt_timeout_s=per_attempt,
             transport=transport,
         )
