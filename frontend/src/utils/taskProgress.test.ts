@@ -43,6 +43,9 @@ describe('taskProgress', () => {
     expect(at('verification', { found: 4, wanted: 5 }, [wait({ kind: 'search' })])).toMatchObject({
       text: 'looking for the devices with the new settings, 4 of 5 found', showWaits: true,
     })
+    // The host compares after each round, so nothing is known during the first.
+    expect(at('verification', { found: 0, wanted: 5 })?.text)
+      .toBe('looking for the devices with the new settings, 5 expected')
     expect(at('verification', { found: 0, wanted: 0 })?.text).toBe('looking for the devices with the new settings')
   })
 
@@ -78,6 +81,7 @@ describe('taskSummary', () => {
     expect(summary('discover', { summary: '3 devices answered' })).toBe('3 devices answered')
     expect(summary('channel_scan', { summary: { channels: 1, responders_total: 5 } })).toBe('5 answered on 1 channel')
     expect(summary('clear_master_persist', { cleared: ['a'], skipped: [{}], failed: [] })).toBe('1 released, 1 did not answer')
+    expect(summary('special_config', { mac: 'M1', key: 'bri', value: 30 })).toBe('confirmed')
     expect(summary('fwupdate', { x: 1 })).toBeUndefined()
   })
   it('counts every device of a channel change once', () => {

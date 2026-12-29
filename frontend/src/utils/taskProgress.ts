@@ -78,7 +78,8 @@ export function taskProgress(task: TaskSnapshot, nameOf: (mac: string) => string
     if (retry) text += `, no answer yet, attempt ${retry.round} of ${retry.rounds}`
   } else if (stage in STAGES) {
     text = STAGES[stage]!
-    if (meta.wanted) text += `, ${meta.found} of ${meta.wanted} found`
+    // ``found`` is what the rounds before this one have brought.
+    if (meta.wanted) text += meta.found ? `, ${meta.found} of ${meta.wanted} found` : `, ${meta.wanted} expected`
   } else if (waits.length === 0) {
     text = STAGES.INIT!
   } else {
@@ -131,6 +132,8 @@ export function taskSummary(task: TaskSnapshot): string | undefined {
         [count(summary.skipped_offline) + count(summary.offline_skipped), 'offline'],
       )
     }
+    case 'special_config':
+      return 'confirmed'
     case 'clear_master_persist':
       return list(`${count(r.cleared)} released`, [count(r.skipped), 'did not answer'], [count(r.failed), 'failed'])
   }
