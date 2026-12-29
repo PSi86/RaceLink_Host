@@ -624,6 +624,16 @@ class OTAWorkflowService:
                                     attempt=attempt,
                                     message=f"Uploading firmware (try {attempt}/{retries})",
                                 )
+                                # Every node answers at the same address, and
+                                # the host may have joined another one since
+                                # the last check.
+                                if not self.ota.wait_for_expected_node(
+                                    base_url, expected_mac, timeout_s=15.0, poll_s=1.0,
+                                ):
+                                    raise RuntimeError(
+                                        f"node {expected_mac} did not answer before try {attempt}"
+                                        + (f", after: {last_err}" if last_err else "")
+                                    )
                                 # 60 s reflects the real ESP flash + reboot
                                 # cycle better than the legacy 30 s default;
                                 # the retry loop still bounds total time.

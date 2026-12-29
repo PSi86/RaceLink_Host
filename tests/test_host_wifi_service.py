@@ -497,6 +497,150 @@ class OpenApFallbackTests(unittest.TestCase):
         self.assertNotIn("open-mode connect also failed", msg)
 
 
+class NoAddressFromNodeTests(unittest.TestCase):
+    """The node's DHCP answers are broadcasts, which WiFi does not repeat.
+
+    Bench, 2026-12-28: 70 to 85 % of them were lost while normal packets all
+    arrived. The host associated, got no address and gave the update up.
+    """
+
+    TIMEOUT = "Error: Timeout 12 sec expired."
+
+    def setUp(self):
+        self.svc = HostWifiService()
+        self.calls: list[list[str]] = []
+        self.connect = _err(self.TIMEOUT, returncode=3)
+        self.con_up = _ok()
+
+        def nmcli(args, timeout_s: float = 20.0):
+            self.calls.append(list(args))
+            if "connect" in args:
+                return self.connect
+            if "up" in args:
+                return self.con_up
+            return _ok()
+
+        self.svc.nmcli_run = nmcli  # type: ignore[method-assign]
+
+    def _connect(self):
+        self.svc._dev_wifi_connect(
+            "WLED_RaceLink_AP", "wled1234", iface="wlan0",
+            bssid="90:70:69:26:CA:25", timeout_s=30.0,
+        )
+
+    def test_uses_an_address_of_its_own(self):
+        self._connect()
+        modify, up = self.calls[-2:]
+        self.assertEqual(modify[:4], ["con", "modify", "id", "WLED_RaceLink_AP"])
+        self.assertEqual(modify[modify.index("ipv4.method") + 1], "manual")
+        self.assertEqual(modify[modify.index("ipv4.addresses") + 1], "4.3.2.200/24")
+        # Otherwise another node with the same WiFi name can be picked.
+        self.assertEqual(modify[modify.index("802-11-wireless.bssid") + 1], "90:70:69:26:CA:25")
+        self.assertEqual(
+            up,
+            ["--wait", "30", "con", "up", "id", "WLED_RaceLink_AP",
+             "ifname", "wlan0", "ap", "90:70:69:26:CA:25"],
+        )
+
+    def test_does_not_wait_the_whole_time_for_the_node(self):
+        self._connect()
+        first = next(c for c in self.calls if "connect" in c)
+        self.assertEqual(first[:2], ["--wait", "12"])
+
+    def test_the_first_error_is_reported_if_that_fails_too(self):
+        self.con_up = _err("Error: second attempt", returncode=4)
+        with self.assertRaisesRegex(RuntimeError, "Timeout 12 sec"):
+            self._connect()
+
+    def test_other_errors_do_not_change_the_profile(self):
+        self.connect = _err("Error: Secrets were required", returncode=4)
+        with self.assertRaisesRegex(RuntimeError, "Secrets were required"):
+            self._connect()
+        self.assertFalse([c for c in self.calls if "modify" in c or "up" in c])
+
+
+class RightNodeTests(unittest.TestCase):
+    """All nodes use the same WiFi name.
+
+    ``nmcli dev wifi connect ... bssid X`` does not store X in the connection
+    (nmcli 1.52.1, bench 2026-12-28), so with two nodes open the host joined
+    the wrong one in 9 of 14 cases.
+    """
+
+    BSSID = "90:70:69:26:CA:25"
+
+    def setUp(self):
+        self.svc = HostWifiService()
+        self.calls: list[list[str]] = []
+        self.security = "WPA2"
+        self.results: dict[str, subprocess.CompletedProcess] = {}
+
+        def nmcli(args, timeout_s: float = 20.0):
+            self.calls.append(list(args))
+            if "BSSID,SECURITY" in args:
+                bssid = self.BSSID.replace(":", "\\:")
+                return _ok(f"90\\:70\\:69\\:21\\:E3\\:E1:WPA2\n{bssid}:{self.security}\n")
+            for word, result in self.results.items():
+                if word in args:
+                    return result
+            return _ok()
+
+        self.svc.nmcli_run = nmcli  # type: ignore[method-assign]
+
+    def _connect(self):
+        self.svc._dev_wifi_connect(
+            "WLED_RaceLink_AP", "wled1234", iface="wlan0", bssid=self.BSSID, timeout_s=30.0,
+        )
+
+    def _calls_with(self, word):
+        return [c for c in self.calls if word in c]
+
+    def test_connection_is_bound_to_the_node_before_it_starts(self):
+        self._connect()
+        add, up = self.calls[-2:]
+        self.assertEqual(add[:4], ["con", "add", "type", "wifi"])
+        self.assertEqual(add[add.index("con-name") + 1], "WLED_RaceLink_AP")
+        self.assertEqual(add[add.index("802-11-wireless.bssid") + 1], self.BSSID)
+        self.assertEqual(add[add.index("wifi-sec.psk") + 1], "wled1234")
+        self.assertEqual(
+            up,
+            ["--wait", "12", "con", "up", "id", "WLED_RaceLink_AP",
+             "ifname", "wlan0", "ap", self.BSSID],
+        )
+        self.assertFalse(self._calls_with("connect"))
+
+    def test_other_security_is_left_to_nmcli(self):
+        for security in ("", "WPA3", "WEP"):
+            with self.subTest(security=security):
+                self.calls.clear()
+                self.security = security
+                self._connect()
+                self.assertTrue(self._calls_with("connect"))
+                self.assertFalse(self._calls_with("add"))
+
+    def test_no_address_from_the_node(self):
+        first_up = _err("Error: Timeout expired (12 seconds)", returncode=3)
+        ups = iter([first_up, _ok()])
+        plain = self.svc.nmcli_run
+        self.svc.nmcli_run = lambda args, timeout_s=20.0: (  # type: ignore[method-assign]
+            plain(args, timeout_s) if "up" not in args else (self.calls.append(list(args)), next(ups))[1]
+        )
+        self._connect()
+        self.assertEqual(len(self._calls_with("up")), 2)
+        self.assertIn("4.3.2.200/24", self.calls[-2])
+
+    def test_missing_permission_names_the_setup_command(self):
+        self.results["add"] = _err("Error: Failed to add 'x' connection: Insufficient privileges")
+        with self.assertRaisesRegex(RuntimeError, "polkit"):
+            self._connect()
+        self.assertFalse(self._calls_with("up"))
+
+    def test_wrong_password_is_reported(self):
+        self.results["up"] = _err("Error: Connection activation failed: Secrets were required", returncode=4)
+        with self.assertRaisesRegex(RuntimeError, "Secrets were required"):
+            self._connect()
+
+
 class DisconnectApTests(unittest.TestCase):
     def setUp(self):
         self.svc = HostWifiService()
