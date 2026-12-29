@@ -896,6 +896,13 @@ class GatewayService:
             targets = online_members or ack_pool
         else:
             targets = [device]
+        if not any(bool(getattr(dev, "link_online", False)) for dev in targets):
+            # Nobody is expected to answer. One attempt still reaches a device
+            # that has just been switched on; its ACK marks it online, and the
+            # next frame gets the full retry budget again. The attempt keeps
+            # its reply window: the gateway sends a stream in several packets
+            # and rejects the next frame until the last one is out.
+            retries = 0
 
         target_last3 = {mac_last3_from_hex(dev.addr) for dev in targets if dev and dev.addr}
         target_last3.discard(b"\xFF\xFF\xFF")
