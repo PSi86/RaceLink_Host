@@ -25,6 +25,7 @@ import os
 import threading
 
 from ...domain import RL_Device, RL_DeviceGroup, RL_Network
+from ...domain.rf_channels import channel_rf_config
 from ...transport import LP
 from ...transport.gateway_events import (
     EV_RF_CHANGED,
@@ -50,17 +51,11 @@ NET_ETH_PADDOCK = "33333333-3333-4333-8333-333333333333"
 GW_MAC_NORTH = "AA11BB22CC01"
 GW_MAC_SOUTH = "AA11BB22CC02"
 
-# Wire-format P_RfConfig dicts. The exact field values are cosmetic for the
-# screenshots — what matters is that each network's persisted ``rf_config``
-# matches what its FakeRfTransport echoes, so the bind diff is empty -> BOUND.
-RF_CONFIG_MAIN = {
-    "freq_hz": 868100000, "bw_khz_x10": 1250, "sf": 9, "cr_den": 5,
-    "sync_word": 18, "tx_power_dbm": 14, "preamble": 8,
-}
-RF_CONFIG_CHICANE = {
-    "freq_hz": 869525000, "bw_khz_x10": 1250, "sf": 10, "cr_den": 5,
-    "sync_word": 18, "tx_power_dbm": 17, "preamble": 8,
-}
+# Channels of the table, so the Network Manager shows them. Each network's
+# persisted ``rf_config`` must match what its FakeRfTransport echoes, so that
+# the bind diff is empty -> BOUND.
+RF_CONFIG_MAIN = channel_rf_config("EU868", 1)
+RF_CONFIG_CHICANE = channel_rf_config("EU868", 2)
 
 
 def is_sim_enabled() -> bool:
@@ -239,10 +234,10 @@ class FakeRfTransport(OffChannel):
 def _networks() -> list:
     return [
         RL_Network(id=NET_RF_MAIN, name="Main Straight", kind="rf",
-                   gateway_mac=GW_MAC_NORTH, region="EU868", channel_id=0,
+                   gateway_mac=GW_MAC_NORTH, region="EU868", channel_id=1,
                    rf_config=dict(RF_CONFIG_MAIN)),
         RL_Network(id=NET_RF_CHICANE, name="Chicane", kind="rf",
-                   gateway_mac=GW_MAC_SOUTH, region="EU868", channel_id=3,
+                   gateway_mac=GW_MAC_SOUTH, region="EU868", channel_id=2,
                    rf_config=dict(RF_CONFIG_CHICANE)),
         RL_Network(id=NET_ETH_PADDOCK, name="Paddock LAN", kind="ethernet",
                    eth_config={"node_port": 5078, "host_port": 5079,
@@ -367,7 +362,7 @@ def _seed_scenes(rl) -> None:
         {"kind": "wled_preset", "target": {"kind": "groups", "value": [3]},
          "params": {"presetId": 1, "brightness": 200}},
         {"kind": "startblock", "target": {"kind": "groups", "value": [1]},
-         "params": {"fn_key": 1}},
+         "params": {"fn_key": "startblock_control"}},
         {"kind": "sync"},
         {"kind": "delay", "duration_ms": 1500},
         {"kind": "offset_group", "target": {"kind": "groups", "value": [1, 2]},
@@ -376,6 +371,8 @@ def _seed_scenes(rl) -> None:
              {"kind": "rl_preset", "target": {"kind": "broadcast"},
               "params": {"presetId": 3, "brightness": 220}},
          ]},
+        {"kind": "fade", "target": {"kind": "except", "value": [1]},
+         "params": {"level": 30, "duration_ms": 2000}},
     ]
     scenes = [
         {"label": "Race Start Sequence", "actions": race_start_actions, "stop_on_error": True},

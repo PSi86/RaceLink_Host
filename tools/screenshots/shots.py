@@ -38,6 +38,7 @@ _ACTION_ROWS = [
     ("scene_action_sync", "Scene action: SYNC (fire armed actions)"),
     ("scene_action_delay", "Scene action: Delay"),
     ("scene_action_offset_group", "Scene action: Offset Group container (with child + offset formula)"),
+    ("scene_action_fade", "Scene action: Global Fade, with the note that it leaves groups dimmed"),
 ]
 
 
@@ -167,7 +168,7 @@ def _scenes_page(cap) -> None:
         "scenes_sidebar_list", "Scene list sidebar (with scope badges)",
         "aside", "aside ul li:last-child"))
 
-    # Fit the viewport to the action list so the whole editor (all 7 actions
+    # Fit the viewport to the action list so the whole editor (all 8 actions
     # + footer) is captured without internal scrolling.
     def editor_full():
         cap.autosize_selector("main > section .overflow-auto")

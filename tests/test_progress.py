@@ -9,11 +9,11 @@ import time
 import unittest
 from unittest import mock
 
+from racelink.domain.rf_channels import channel_rf_config
 from racelink.services import onboarding_service, rf_migration_service, rf_timing
 from racelink.transport import LP
 from racelink.transport.gateway_serial import SendOutcome
 from tests.test_group_restore import GW_A, NODE_1, NODE_2, NODE_3
-from tests.test_rf_migration_service import _NEW_CFG
 from tests.test_stable_group_numbers import StableGroupNumbers, StatusRadio
 
 
@@ -210,7 +210,7 @@ class ProgressTests(StableGroupNumbers):
 
         self.host.gateway_bind_service.get(GW_A).rf_config_actual = dict(self.net_a.rf_config)
         route = self.bp.routes[("/api/networks/<network_id>/migrate", ("POST",))]
-        self.api.request.get_json = lambda silent=True: {"target_rf_config": _NEW_CFG}
+        self.api.request.get_json = lambda silent=True: {"target_rf_config": channel_rf_config("EU868", 3)}
         with mock.patch.object(rf_migration_service, "_REBOOT_WAIT_S", 0.15), \
                 mock.patch.object(self.host.gateway_service, "set_gateway_rf_config", gateway_changes):
             self.assertTrue(route("net-a")["ok"])
