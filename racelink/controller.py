@@ -1768,13 +1768,20 @@ class RaceLink_Host:
         groupFilter: int = 255,
         targetDevice: Optional[RL_Device] = None,
         addToGroup: int = -1,
+        on_wait=None,
     ) -> dict:
-        """:meth:`getDevices` with everything the search has found out."""
+        """:meth:`getDevices` with everything the search has found out.
+
+        ``on_wait`` is told what the search is waiting for, see
+        :meth:`DiscoveryService.discover_devices`.
+        """
         result = self.discovery_service.discover_devices(
             group_filter=groupFilter,
             target_device=targetDevice,
             add_to_group=addToGroup,
             rounds=rf_timing.SEARCH_MAX_ROUNDS,
+            first_answer_wait=self._first_answer_wait_s,
+            on_wait=on_wait,
         )
         found = int(result.get("found", 0) or 0)
         # Plan P2-8: `_notify` already handles the "no ui" case, so the local
@@ -1785,6 +1792,14 @@ class RaceLink_Host:
             msg = "Device Discovery finished with {} devices found.".format(found)
         self._notify(msg)
         return result
+
+    def _first_answer_wait_s(self, transport) -> float:
+        """How long a search waits for the first answer on this gateway, by the
+        radio settings the gateway itself has reported."""
+        rec = self.gateway_bind_service.get(getattr(transport, "ident_mac", None) or "")
+        return rf_timing.first_answer_wait_s(
+            getattr(transport, "kind", None), rec.rf_config_actual if rec is not None else None,
+        )
 
     def getStatus(
         self,

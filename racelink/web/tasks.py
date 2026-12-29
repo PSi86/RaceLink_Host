@@ -17,6 +17,9 @@ class TaskManager:
         self._master_state = master_state
         self._logger = logger
         self._lock = threading.Lock()
+        # Snapshot and send in one go: with several threads reporting, an
+        # older state must not reach the page after a newer one.
+        self._publish_lock = threading.Lock()
         self._task = None
         self._task_seq = 0
         # Cooperative cancel: set by ``request_cancel`` from the web thread,
@@ -42,7 +45,41 @@ class TaskManager:
             snap["elapsed_s"] = max(0.0, ref - started)
         else:
             snap["elapsed_s"] = None
+        now = time.monotonic()
+        snap["waits"] = [
+            {
+                **{k: v for k, v in wait.items() if k != "deadline"},
+                "gateway_id": gateway_id,
+                "remaining_s": None if wait["deadline"] is None else max(0.0, wait["deadline"] - now),
+            }
+            for gateway_id, wait in snap["waits"].items()
+        ]
         return snap
+
+    def _publish(self):
+        with self._publish_lock:
+            self._broadcast("task", self.snapshot())
+
+    def wait_reporter(self):
+        """For the ``on_wait`` of a search that runs in the current task.
+
+        What the search is waiting for on each gateway becomes ``waits`` in the
+        task. ``remaining_s`` is worked out for every snapshot, like
+        ``elapsed_s``, so it needs no common clock with the browser. A report
+        that comes after the task has ended is dropped.
+        """
+        with self._lock:
+            task = self._task
+
+        def report(transport, state):
+            gateway_id = str(getattr(transport, "ident_mac", "") or "")
+            with self._lock:
+                if task is None or self._task is not task or task["state"] != "running":
+                    return
+                task["waits"] = {**task["waits"], gateway_id: dict(state)}
+            self._publish()
+
+        return report
 
     def update(self, **updates):
         with self._lock:
@@ -50,7 +87,7 @@ class TaskManager:
                 return
             for key, value in updates.items():
                 self._task[key] = value
-        self._broadcast("task", self.snapshot())
+        self._publish()
 
     def is_running(self) -> bool:
         with self._lock:
@@ -74,7 +111,7 @@ class TaskManager:
         # Broadcast outside the lock so SSE consumers see the
         # ``cancel_requested`` flag immediately (before the worker's next
         # state transition).
-        self._broadcast("task", self.snapshot())
+        self._publish()
         return True
 
     def is_cancel_requested(self) -> bool:
@@ -103,13 +140,14 @@ class TaskManager:
                 "last_error": None,
                 "result": None,
                 "cancel_requested": False,
+                "waits": {},
             }
             # Fresh cancel event per task. The previous task's event (if
             # any) is dropped here — no need to clear it; the worker that
             # observed it has already exited.
             self._cancel_event = threading.Event()
 
-        self._broadcast("task", self.snapshot())
+        self._publish()
 
         def runner():
             try:

@@ -27,7 +27,7 @@ import logging
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 
 def _gw_short(gateway_id: Optional[str]) -> str:
@@ -81,8 +81,14 @@ class PendingMatcher:
       idle-complete if no further match arrives within this many seconds.
       0.0 disables idle-mode (only ``max_timeout_s`` applies — original
       unicast semantics).
+    * ``first_timeout_s`` — gives up earlier than ``max_timeout_s`` when
+      nothing at all has arrived by then. ``None`` = no earlier.
     * ``max_timeout_s`` — hard ceiling from the moment the matcher is
       registered. Always applies.
+    * ``on_window`` — called as ``(collected, window_s, deadline)`` when the
+      wait starts and after every match: the wait ends at ``deadline``
+      (monotonic time) unless something arrives before. Runs in the waiting
+      thread, without any lock.
 
     The registry mutates ``collected`` / ``last_match_ts`` / ``done`` under
     the matcher's internal condition; callers should only read these fields
@@ -111,7 +117,9 @@ class PendingMatcher:
     # --- collection semantics ---
     expected_count: int = 1
     idle_timeout_s: float = 0.0
+    first_timeout_s: Optional[float] = None
     max_timeout_s: float = 1.0
+    on_window: Optional[Callable[[list[dict], float, float], None]] = None
 
     # --- state (registry-managed) ---
     collected: list[dict] = field(default_factory=list)
@@ -181,12 +189,24 @@ class PendingMatcher:
         was otherwise marked done."""
         return self._done or len(self.collected) >= self.expected_count
 
+    def _window(self, anchor: float) -> tuple[float, float]:
+        """``(start, deadline)`` of the time a further match has to arrive in."""
+        start = anchor
+        deadline = anchor + float(self.max_timeout_s)
+        if self.last_match_ts is None:
+            if self.first_timeout_s is not None:
+                deadline = min(deadline, anchor + float(self.first_timeout_s))
+        elif self.idle_timeout_s > 0.0:
+            start = self.last_match_ts
+            deadline = min(deadline, start + float(self.idle_timeout_s))
+        return start, deadline
+
     def wait(self, *, on_send_complete: Optional[float] = None) -> str:
         """Block until done, idle window closes, or max_timeout elapses.
 
         Returns the termination reason: ``"count"`` (expected reached),
         ``"idle"`` (silence after first match), ``"max_timeout"`` (ceiling
-        with at least one match), ``"no_reply"`` (ceiling without any match).
+        with at least one match), ``"no_reply"`` (nothing arrived in time).
 
         ``on_send_complete`` is the monotonic-time anchor for the hard
         ceiling. If ``None``, the matcher's ``registered_ts`` is used. Callers
@@ -197,22 +217,27 @@ class PendingMatcher:
         t_anchor = on_send_complete if on_send_complete is not None else self.registered_ts
         hard_deadline = t_anchor + float(self.max_timeout_s)
 
-        with self._cond:
-            while True:
+        reported = -1
+        while True:
+            with self._cond:
                 if self.done:
                     return "count"
+                start, deadline = self._window(t_anchor)
                 now = time.monotonic()
-                if now >= hard_deadline:
-                    return "max_timeout" if self.last_match_ts is not None else "no_reply"
-                if self.last_match_ts is not None and self.idle_timeout_s > 0.0:
-                    idle_deadline = self.last_match_ts + float(self.idle_timeout_s)
-                    effective = min(idle_deadline, hard_deadline)
-                    wait_s = effective - now
-                    if wait_s <= 0.0:
-                        return "idle"
-                else:
-                    wait_s = hard_deadline - now
-                self._cond.wait(timeout=max(0.0, wait_s))
+                if now >= deadline:
+                    if self.last_match_ts is None:
+                        return "no_reply"
+                    return "max_timeout" if now >= hard_deadline else "idle"
+                if self.on_window is None or reported == len(self.collected):
+                    self._cond.wait(timeout=deadline - now)
+                    continue
+                collected = list(self.collected)
+            reported = len(collected)
+            try:
+                self.on_window(collected, deadline - start, deadline)
+            except Exception:
+                # swallow-ok: only for display, it must not end the wait
+                logger.debug("matcher: on_window raised", exc_info=True)
 
 
 class PendingMatcherRegistry:

@@ -47,7 +47,8 @@ class DiscoveryService:
         return getattr(self.controller, "transport", None)
 
     def discover_devices(self, *, group_filter=255, target_device=None,
-                         add_to_group=-1, transport=None, rounds=1) -> dict:
+                         add_to_group=-1, transport=None, rounds=1,
+                         first_answer_wait=None, on_wait=None) -> dict:
         """Trigger an ``OPC_DEVICES`` broadcast and collect IDENTIFY_REPLYs.
 
         Transport selection:
@@ -75,13 +76,29 @@ class DiscoveryService:
         ``rounds``: how often to ask at most. A gateway is asked again as long
         as the round before has brought a further node, because an answer can
         be lost when all nodes answer at once.
-        """
-        if transport is not None:
-            return self._discover(group_filter, target_device, add_to_group, transport, rounds)
-        with self.gateway_service.hold_group_restores():
-            return self._discover(group_filter, target_device, add_to_group, None, rounds)
 
-    def _discover(self, group_filter, target_device, add_to_group, transport, rounds) -> dict:
+        ``first_answer_wait``: ``transport -> seconds``, how long to wait for
+        the first answer. Without it the whole window of 5 s, which also hears
+        nodes that are just restarting and announce themselves.
+
+        ``on_wait``: called as ``(transport, state)`` for every change of what
+        the search is waiting for, from the thread of that transport.
+        ``state`` has ``round`` and ``rounds``, ``answered`` (different nodes so
+        far), ``done``, and ``window_s`` and ``deadline`` (monotonic time): the
+        round ends then unless a further answer arrives. Both are ``None``
+        while the question is being sent and when the search is done.
+        """
+        def on_transport(t):
+            return self._discover_on_transport(
+                t, group_filter, target_device, rounds, first_answer_wait, on_wait,
+            )
+
+        if transport is not None:
+            return self._discover(on_transport, target_device, add_to_group, transport, rounds)
+        with self.gateway_service.hold_group_restores():
+            return self._discover(on_transport, target_device, add_to_group, None, rounds)
+
+    def _discover(self, on_transport, target_device, add_to_group, transport, rounds) -> dict:
         # Resolve the transports to probe (see docstring).
         if transport is not None:
             transports = [transport]
@@ -121,14 +138,14 @@ class DiscoveryService:
         answers: dict[str, int] = {}
         found = 0
         if len(transports) == 1:
-            sub = self._discover_on_transport(transports[0], group_filter, target_device, rounds)
+            sub = on_transport(transports[0])
             responders |= set(sub.get("responders") or ())
             answers.update(sub.get("answers") or {})
             found += int(sub.get("found") or 0)
         else:
             fanout_results = broadcast_fanout(
                 transports,
-                lambda t: self._discover_on_transport(t, group_filter, target_device, rounds),
+                on_transport,
                 timeout_s=rounds * rf_timing.COLLECT_MAX_CEILING_S + 1.0,
                 label="discover_devices",
             )
@@ -169,12 +186,32 @@ class DiscoveryService:
             "assigned_group": assigned_group,
         }
 
-    def _discover_on_transport(self, transport, group_filter, target_device, rounds) -> dict:
+    def _discover_on_transport(self, transport, group_filter, target_device, rounds,
+                               first_answer_wait, on_wait) -> dict:
         """Ask on a single transport, up to ``rounds`` times, until no further
         node answers."""
         answers: dict[str, int] = {}
+        number = 1
+
+        def report(heard=(), window_s=None, deadline=None, done=False):
+            if on_wait is None:
+                return
+            try:
+                on_wait(transport, {
+                    "round": number, "rounds": rounds, "answered": len(answers.keys() | set(heard)),
+                    "window_s": window_s, "deadline": deadline, "done": done,
+                })
+            except Exception:
+                # swallow-ok: only for display, it must not end the search
+                logger.debug("discover_devices: on_wait raised", exc_info=True)
+
+        first_s = first_answer_wait(transport) if first_answer_wait is not None else None
         for number in range(1, rounds + 1):
-            heard = self._ask(transport, group_filter, target_device)
+            report()
+            heard = self._ask(
+                transport, group_filter, target_device, first_s,
+                lambda events, window_s, deadline: report(self._reported_groups(events), window_s, deadline),
+            )
             further = heard.keys() - answers.keys()
             answers.update(heard)
             logger.debug(
@@ -183,15 +220,30 @@ class DiscoveryService:
             )
             if not further:
                 break
+        report(done=True)
         return {"found": len(answers), "responders": set(answers), "answers": answers}
 
-    def _ask(self, transport, group_filter, target_device) -> dict[str, int]:
+    def _reported_groups(self, events) -> dict[str, int]:
+        """``{mac: reported group}`` of the ``IDENTIFY_REPLY`` events."""
+        answers: dict[str, int] = {}
+        for ev in events:
+            mac6 = ev.get("mac6")
+            if isinstance(mac6, (bytes, bytearray)) and len(mac6) == 6:
+                mac = bytes(mac6).hex()
+            else:
+                mac = self.controller._to_hex_str(ev.get("sender3"))
+            if mac:
+                answers[mac.upper()] = int(ev.get("groupId") or 0) & 0xFF
+        return answers
+
+    def _ask(self, transport, group_filter, target_device, first_s, on_window) -> dict[str, int]:
         """Send one ``OPC_DEVICES`` on a single transport and collect the
         IDENTIFY_REPLYs that arrive through it.
 
-        Returns ``{mac: reported group}``. The matcher is scoped to the transport's ``ident_mac`` so, under the multi-transport
-        fan-out, each transport only counts the replies that came back on its
-        own radio (the per-``gateway_id`` registry bucket).
+        Returns ``{mac: reported group}``. The matcher is scoped to the
+        transport's ``ident_mac`` so, under the multi-transport fan-out, each
+        transport only counts the replies that came back on its own radio (the
+        per-``gateway_id`` registry bucket).
         """
         self.gateway_service.install_transport_hooks(transport=transport)
 
@@ -226,21 +278,13 @@ class DiscoveryService:
             discriminator_value="IDENTIFY_REPLY",
             expected_count=2**31,
             idle_timeout_s=rf_timing.COLLECT_IDLE_TIMEOUT_S,
-            max_timeout_s=rf_timing.COLLECT_MAX_CEILING_S,
+            first_timeout_s=first_s,
+            max_timeout_s=max(rf_timing.COLLECT_MAX_CEILING_S, first_s or 0.0),
+            on_window=on_window,
         )
         replies, _reason = self.gateway_service.send_and_match(
             lambda: transport.send_get_devices(recv3=recv3, group_id=group_id, flags=0),
             matcher,
             transport=transport,
         )
-
-        answers: dict[str, int] = {}
-        for ev in replies:
-            mac6 = ev.get("mac6")
-            if isinstance(mac6, (bytes, bytearray)) and len(mac6) == 6:
-                mac = bytes(mac6).hex()
-            else:
-                mac = self.controller._to_hex_str(ev.get("sender3"))
-            if mac:
-                answers[mac.upper()] = int(ev.get("groupId") or 0) & 0xFF
-        return answers
+        return self._reported_groups(replies)

@@ -100,12 +100,15 @@ class _FakeDiscoveryService:
         self.calls: list[dict] = []
 
     def discover_devices(self, *, group_filter=255, target_device=None,
-                         add_to_group=-1, transport=None):
+                         add_to_group=-1, transport=None,
+                         first_answer_wait=None, on_wait=None):
         cfg = self._gw.last_set_cfg or {}
         freq = int(cfg.get("freq_hz", 0))
         responders = set(self._responders.get(freq, []))
         self.calls.append({
             "group_filter": group_filter,
+            "first_answer_wait_s": first_answer_wait(transport),
+            "on_wait": on_wait,
             "freq": freq,
             "transport_ident": getattr(transport, "ident_mac", None),
             "responders": set(responders),

@@ -48,10 +48,12 @@ logger = logging.getLogger(__name__)
 # generous without ballooning the per-channel cost.
 _SETTLE_S = 0.8
 
-# Default dwell — the operator can override via the API. Two seconds
-# is roughly 2x the COLLECT_IDLE_TIMEOUT_S so any single late-comer
-# gets a fair shake without blocking the scan unnecessarily.
+# How long to listen on a channel for the first answer; the operator can
+# override it. Once a device has answered, the channel is done when no
+# further answer arrives for COLLECT_IDLE_TIMEOUT_S.
 DEFAULT_DWELL_S = 2.0
+MIN_DWELL_S = 1.0
+MAX_DWELL_S = 10.0
 
 
 class ChannelScanService:
@@ -86,6 +88,7 @@ class ChannelScanService:
         *,
         identify_dwell_s: float = DEFAULT_DWELL_S,
         progress_cb=None,
+        on_wait=None,
     ) -> dict:
         """Scan ``channel_ids`` on the gateway identified by
         ``gateway_id`` (its ``ident_mac``).
@@ -124,7 +127,12 @@ class ChannelScanService:
         The gateway is volatile-switched onto each channel for the
         duration of its dwell, then restored to the operator's
         pre-scan RF config. NVS is never touched.
+
+        ``identify_dwell_s`` is held between ``MIN_DWELL_S`` and
+        ``MAX_DWELL_S``. ``on_wait`` is told what the scan is waiting for on
+        the current channel, see :meth:`DiscoveryService.discover_devices`.
         """
+        identify_dwell_s = min(max(float(identify_dwell_s), MIN_DWELL_S), MAX_DWELL_S)
         result: dict = {
             "ok": False,
             "gateway_id": str(gateway_id or "").upper(),
@@ -224,20 +232,17 @@ class ChannelScanService:
 
                 self._emit_progress(
                     progress_cb, stage="dwell",
-                    index=idx, total=total, channel_id=ch_id,
+                    index=idx, total=total, channel_id=ch_id, name=ch_name,
                     dwell_s=float(identify_dwell_s),
                 )
-                # Use the existing discovery helper — it builds a
-                # wildcard matcher with an idle-timeout, which is the
-                # exact "broadcast + dwell for late-comers" shape we
-                # need. We override the max ceiling by sleeping AFTER
-                # the call, but the matcher's own idle timeout
-                # (COLLECT_IDLE_TIMEOUT_S, ~600 ms) gives the dwell
-                # its early-exit behaviour.
+                # The dwell is the wait for the first answer. The idle
+                # timeout of the search ends the channel after the last.
                 try:
                     disc = disc_service.discover_devices(
                         group_filter=255,
                         transport=transport,
+                        first_answer_wait=lambda _transport: identify_dwell_s,
+                        on_wait=on_wait,
                     )
                 except Exception:
                     logger.exception(

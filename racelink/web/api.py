@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import time
 
 from flask import jsonify, request
@@ -1402,6 +1403,8 @@ def register_api_routes(bp, ctx):
             return jsonify({"ok": False, "error": "channel_ids must be a list"}), 400
         try:
             dwell = float(body.get("identify_dwell_s", 2.0))
+            if not math.isfinite(dwell):
+                raise ValueError(dwell)
         except (TypeError, ValueError):
             return jsonify({"ok": False, "error": "identify_dwell_s must be a number"}), 400
         if ctx.tasks.is_running():
@@ -1418,6 +1421,7 @@ def register_api_routes(bp, ctx):
                 channel_ids=channel_ids,
                 identify_dwell_s=dwell,
                 progress_cb=_progress,
+                on_wait=ctx.tasks.wait_reporter(),
             )
 
         task = ctx.tasks.start(
@@ -2066,6 +2070,7 @@ def register_api_routes(bp, ctx):
             before = groups_before(ctx.rl_instance)
             result = ctx.rl_instance.searchDevices(
                 groupFilter=discovery_filter, addToGroup=add_to_group,
+                on_wait=ctx.tasks.wait_reporter(),
             )
             nodes = describe_answers(
                 ctx.rl_instance, before, result["answers"], since,

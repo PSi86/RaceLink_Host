@@ -106,6 +106,29 @@ budget) and as the cap for the dynamic
 ``compute_collect_max_timeout`` ceiling.
 """
 
+FIRST_ANSWER_WAIT_S: float = 2.0
+"""How long a search waits for the first answer (seconds).
+
+A node answers 50 to 300 ms after the question. In 71 answered searches on
+hardware (SF7, 125 kHz) the first answer was there after 0.66 s at most.
+"""
+
+
+def first_answer_wait_s(kind, rf_config) -> float:
+    """How long to wait for the first answer on a network.
+
+    Slower radio settings than SF7 at 125 kHz have not been measured, and those
+    of a gateway may be unknown: both get the whole window.
+    """
+    if kind == "ethernet":
+        return FIRST_ANSWER_WAIT_S
+    try:
+        symbol_ms = 2 ** int(rf_config["sf"]) / (int(rf_config["bw_khz_x10"]) / 10)
+    except (KeyError, TypeError, ValueError, ZeroDivisionError):
+        return COLLECT_MAX_CEILING_S
+    return FIRST_ANSWER_WAIT_S if 0 < symbol_ms <= 2 ** 7 / 125 else COLLECT_MAX_CEILING_S
+
+
 SEARCH_MAX_ROUNDS: int = 3
 """How often a search for devices asks at most.
 
