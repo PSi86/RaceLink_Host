@@ -220,6 +220,20 @@ class GroupRestoreTests(unittest.TestCase):
         self.assertTrue(self.host.group_restore_service.join())
         self.assertEqual(len(radio.questions()), 3)
 
+    def test_a_silent_network_does_not_delay_the_others(self):
+        self.known(NODE_1, 5)
+        first, silent = Radio(GW_A, {NODE_1: 0}), Radio(GW_B, {}, RF_CONFIG_CHICANE)
+        still_listening = threading.Event()
+        self.addCleanup(still_listening.set)
+        silent.on_question = lambda: still_listening.wait(5)
+        with self.assertLogs("racelink.services.group_restore_service", "INFO") as logs:
+            self.start_host(silent, first)
+            self.assertTrue(wait_for(lambda: first.nodes[NODE_1] == 5), first.sent)
+            still_listening.set()
+            self.assertTrue(self.host.group_restore_service.join())
+        self.assertEqual(len(logs.output), 1, logs.output)
+        self.assertIn(GW_A, logs.output[0])
+
     def test_unknown_node_is_listed_but_gets_no_group(self):
         radio = Radio(GW_A, {NODE_3: 0})
         self.start_host(radio)

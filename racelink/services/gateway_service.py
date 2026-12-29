@@ -110,9 +110,10 @@ class GatewayService:
         # list (which may include unrelated workers). Keyed by 12-char
         # uppercase MAC hex. See ``wait_for_auto_restore``.
         self._auto_restore_futures_by_mac: dict[str, Future] = {}
-        # One dict per search that is listening right now, see
+        # One entry per search that is listening right now: the gateway it
+        # listens on (None for all) and the nodes waiting for their group. See
         # ``hold_group_restores``. Guarded by ``_auto_reassign_lock``.
-        self._group_restore_holds: list[dict[str, tuple]] = []
+        self._group_restore_holds: list[tuple[Optional[str], dict[str, tuple]]] = []
         # Per-MAC threading.Event signalling "device sent IDENTIFY_REPLY".
         # Used by OTA to gate "next device starts" on "previous device
         # rebooted and re-registered on RaceLink radio". The event is
@@ -2131,46 +2132,58 @@ class GatewayService:
         # A search is listening: sending now would drown the answers of the
         # other nodes. The node gets its group when the search has finished.
         with self._auto_reassign_lock:
-            if self._group_restore_holds:
-                for waiting in self._group_restore_holds:
+            listening = self._holds_covering(gateway_id)
+            if listening:
+                for waiting in listening:
                     waiting[mac] = (dev, gateway_id)
                 return
         self._start_group_restore(dev, mac, stored_group, gateway_id)
 
+    def _holds_covering(self, gateway_id) -> list[dict[str, tuple]]:
+        """The searches that listen on ``gateway_id``. Needs
+        ``_auto_reassign_lock``."""
+        return [
+            waiting for listens_on, waiting in self._group_restore_holds
+            if listens_on is None or listens_on == gateway_id
+        ]
+
     @contextmanager
-    def hold_group_restores(self):
-        """Collect known nodes that report "no group" while a search listens.
+    def hold_group_restores(self, gateway_id: Optional[str] = None):
+        """Collect known nodes that report "no group" while a search listens
+        on ``gateway_id``, or on all gateways.
 
         Yields a dict, keyed by MAC, of the nodes waiting for their group. They
         are sent it on exit, except those that were given a group meanwhile
-        (:meth:`forget_group_restore`). When several searches overlap, the last
-        one to finish does that for all of them.
+        (:meth:`forget_group_restore`). When several searches listen on the same
+        gateway, the last one to finish does that for all of them.
         """
         waiting: dict[str, tuple] = {}
         with self._auto_reassign_lock:
-            self._group_restore_holds.append(waiting)
+            self._group_restore_holds.append((gateway_id, waiting))
         try:
             yield waiting
         finally:
             with self._auto_reassign_lock:
                 # By identity: two empty dicts are equal.
                 self._group_restore_holds = [
-                    h for h in self._group_restore_holds if h is not waiting
+                    h for h in self._group_restore_holds if h[1] is not waiting
                 ]
-                still_listening = bool(self._group_restore_holds)
-                if still_listening:
-                    for mac, entry in waiting.items():
-                        self._group_restore_holds[0].setdefault(mac, entry)
-                due = {} if still_listening else dict(waiting)
-            for mac, (dev, gateway_id) in due.items():
+                due = {}
+                for mac, (dev, heard_on) in waiting.items():
+                    listening = self._holds_covering(heard_on)
+                    if listening:
+                        listening[0].setdefault(mac, (dev, heard_on))
+                    else:
+                        due[mac] = (dev, heard_on)
+            for mac, (dev, heard_on) in due.items():
                 stored_group = int(getattr(dev, "groupId", 0) or 0) & 0xFF
                 if stored_group:
-                    self._start_group_restore(dev, mac, stored_group, gateway_id)
+                    self._start_group_restore(dev, mac, stored_group, heard_on)
 
     def forget_group_restore(self, mac: str) -> None:
         """The search has given this node a group itself."""
         with self._auto_reassign_lock:
-            for waiting in self._group_restore_holds:
+            for _listens_on, waiting in self._group_restore_holds:
                 waiting.pop(str(mac or "").upper(), None)
 
     def _start_group_restore(self, dev, mac: str, stored_group: int, gateway_id) -> None:

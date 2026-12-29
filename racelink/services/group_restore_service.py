@@ -121,7 +121,7 @@ class GroupRestoreService:
         for _ in range(MAX_ROUNDS):
             if not self._wait_until_free(transport):
                 break
-            with self.gateway_service.hold_group_restores() as waiting:
+            with self.gateway_service.hold_group_restores(transport.ident_mac) as waiting:
                 self.discovery_service.discover_devices(
                     group_filter=0, transport=transport,
                 )
@@ -134,7 +134,7 @@ class GroupRestoreService:
                 break
         if found:
             logger.info(
-                "RaceLink: %d known node(s) on %s had no group and were sent theirs: %s",
+                "RaceLink: %d known node(s) on %s had no group and get theirs back: %s",
                 len(found), getattr(transport, "ident_mac", "?"), ", ".join(sorted(found)),
             )
         return found
