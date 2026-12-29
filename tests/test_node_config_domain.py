@@ -43,11 +43,10 @@ class NodeConfigCatalogueTests(unittest.TestCase):
             self.assertIn("message", cmd["destructive"])
             self.assertTrue(cmd["destructive"]["message"])
 
-    def test_known_options_matches_firmware_validation_set(self):
-        # The receiver firmware validates ``option`` against this set;
-        # if the host catalogue grows past it, the new entry would be
-        # rejected on the wire.
-        self.assertEqual(set(known_options()), {0x01, 0x03, 0x04, 0x80, 0x81})
+    def test_known_options_are_those_of_the_firmware(self):
+        # The handler of OPC_CONFIG in racelink_wled.cpp. It confirms an
+        # option it does not know, so nothing else would show the mistake.
+        self.assertEqual(set(known_options()), {0x01, 0x02, 0x03, 0x04, 0x81})
 
     # ---- CONFIG_BITS -------------------------------------------------
 

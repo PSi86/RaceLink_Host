@@ -19,6 +19,7 @@ from racelink.domain import (
     reclaim_numbers,
     state_scope,
 )
+from racelink.domain.node_config import OPT_FORGET_MASTER
 from racelink.domain.rf_channels import refresh_channel_id
 from racelink.services import (
     ConfigService,
@@ -1848,7 +1849,44 @@ class RaceLink_Host:
         with turn:
             return self._send_group(targetDevice, wait_for_ack, on_wait)
 
-    def _send_group(self, targetDevice: RL_Device, wait_for_ack: bool, on_wait=None) -> bool:
+    def forgetMaster(self, targetDevice: RL_Device, on_wait=None) -> None:
+        """Release a node from its gateway, as if it had just been switched on.
+
+        A paired node ignores every other gateway. Forgetting is not enough: the
+        node would keep its group number, and an unpaired node is only looked
+        for in group 0. So it is put there first, while it still listens. The
+        host keeps the stored group, and the node gets it back from the gateway
+        that finds it next.
+
+        Raises ``RuntimeError`` with the reason if the node has not confirmed
+        both steps. It is then paired and in its group, or did not answer.
+        """
+        if self.transport_for_device(targetDevice.addr) is None:
+            raise RuntimeError("no gateway for this device, nothing was sent")
+        with self._group_send_locks_guard:
+            turn = self._group_send_locks.setdefault(str(targetDevice.addr).upper(), threading.Lock())
+        with turn:
+            if targetDevice.groupId:
+                # From here on it is open which number the node has.
+                targetDevice.group_pending = True
+            if not self._send_group(targetDevice, True, on_wait, number=0):
+                raise RuntimeError("the device did not answer, it was not told to forget its gateway")
+            if self.sendConfig(
+                OPT_FORGET_MASTER, data0=1, recv3=mac_last3_from_hex(targetDevice.addr),
+                wait_for_ack=True, on_wait=on_wait,
+            ):
+                return
+            # Paired and without a group it would react to nothing, and no
+            # search of another gateway would find it. The group pairs it again
+            # if only the confirmation was lost.
+            if self._send_group(targetDevice, True, on_wait):
+                raise RuntimeError("the device did not confirm, it still belongs to its gateway and is back in its group")
+            raise RuntimeError("the device stopped answering, it may or may not have forgotten its gateway")
+
+    def _send_group(
+        self, targetDevice: RL_Device, wait_for_ack: bool, on_wait=None, number: Optional[int] = None,
+    ) -> bool:
+        """``number``: another one than the stored group."""
         # Stage 2 Part 3: route the SET_GROUP through the transport that
         # owns this device's network. At N=1 ``transport_for_device``
         # falls back to the only attached transport — behaviour is
@@ -1875,7 +1913,7 @@ class RaceLink_Host:
         self._install_transport_hooks()
 
         recv3 = mac_last3_from_hex(targetDevice.addr)
-        group_id = int(targetDevice.groupId) & 0xFF
+        group_id = int(targetDevice.groupId if number is None else number) & 0xFF
         is_broadcast = recv3 == b"\xFF\xFF\xFF"
 
         if not is_broadcast:

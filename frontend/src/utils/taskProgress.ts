@@ -17,6 +17,7 @@ const TITLES: Record<string, string> = {
   channel_scan: 'Channel scan',
   clear_master_persist: 'Release devices',
   discover: 'Discover Devices',
+  forget_master: 'Forget master MAC',
   force_groups: 'Re-sync group config',
   migrate_groups_to_network: 'Move groups to another network',
   onboarding_case_b: 'Pair Assistant',
@@ -137,6 +138,7 @@ export function taskSummary(task: TaskSnapshot): string | undefined {
     case 'onboarding_case_c':
       if (r.error) return String(r.error)
       return list(`${summary.discovered ?? 0} found`, [count(r.stranded), 'did not answer'])
+    case 'forget_master':
     case 'special_config':
       return 'confirmed'
     case 'clear_master_persist':

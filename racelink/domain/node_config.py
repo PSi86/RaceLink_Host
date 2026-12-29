@@ -5,10 +5,8 @@ catch-all per-node configuration channel. Two operator-meaningful
 catalogues live alongside the protocol-level definition:
 
 * :data:`NODE_CONFIG_COMMANDS` — the ``(option, data0)`` pairs the WebUI
-  exposes as a dropdown. The receiver firmware only validates the
-  ``option`` byte against ``{0x01, 0x03, 0x04, 0x80, 0x81}``; whether a
-  given pair is operator-relevant is a host concern, kept here so the
-  WebUI stays a thin renderer rather than the source of truth.
+  exposes as a dropdown. The node firmware confirms every option, also
+  one it does not know, so a wrong number here shows as a success.
 * :data:`CONFIG_BITS` — semantics of bits 0..7 in the per-device
   ``configByte`` field. The first three bits track the same options the
   CONFIG packet writes; bits 3..7 are firmware-reserved placeholders for
@@ -48,14 +46,17 @@ NODE_CONFIG_COMMANDS: List[NodeConfigCommand] = [
     {"value": "0x03:1", "option": 0x03, "data0": 1, "label": "MAC filter persist enabled"},
     {"value": "0x03:0", "option": 0x03, "data0": 0, "label": "MAC filter persist disabled"},
     {
-        "value": "0x80:1",
-        "option": 0x80,
+        "value": "0x02:1",
+        "option": 0x02,
         "data0": 1,
         "label": "Forget master MAC",
         "destructive": {
             "message": (
-                "Forget the learned Master MAC on the selected node? "
-                "The node will need to re-pair on its next discovery."
+                "Release the selected node from its gateway? It leaves its group "
+                "and reacts to nothing any more until a gateway finds it: with "
+                "Discover Devices, or on its own when a gateway is connected. "
+                "It then gets its group back. With MAC filter persist enabled, "
+                "the node returns to its present gateway when it restarts."
             ),
         },
     },
@@ -82,12 +83,16 @@ NODE_CONFIG_COMMANDS: List[NodeConfigCommand] = [
 MAC_FILTER_BIT = 0x01
 MAC_FILTER_PERSIST_BIT = 0x02
 
-# The ``(option, data0)`` pair that clears master persistence, and the
-# one that makes a node forget the master MAC it already learned.
-# Kept next to the bit masks so the read side and the write side of the
-# same setting cannot drift apart.
+# The option that clears master persistence (``data0`` 0), and the one that
+# makes a node forget the master MAC it already learned. Kept next to the
+# bit masks so the read side and the write side of the same setting cannot
+# drift apart. A node is released with ``RaceLink_Host.forgetMaster``: the
+# option alone leaves it in a state in which no gateway finds it.
 OPT_MAC_FILTER_PERSIST = 0x03
-OPT_FORGET_MASTER = 0x80
+OPT_FORGET_MASTER = 0x02
+# What the host sent instead up to v0.1.9. No firmware has ever known it.
+# ``/api/config`` still takes it.
+OPT_FORGET_MASTER_OLD = 0x80
 
 
 # Per-bit semantics for the device-table ``configByte`` column. Bits 3..7

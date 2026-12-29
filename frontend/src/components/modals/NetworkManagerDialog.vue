@@ -408,8 +408,9 @@ async function onReleaseMasterPersist() {
   const impact = masterPersistImpact.value
   if (!net || !impact) return
   const ok = await confirm.confirm(
-    'Each device is told to stop pinning its master MAC, so a different '
-    + 'gateway can take this network over. Devices that are offline right '
+    'Each device is told to stop pinning its master MAC. It listens to its '
+    + 'present gateway until it is switched off and on again; after that, a '
+    + 'different gateway can take it over. Devices that are offline right '
     + 'now cannot be reached and will keep their pin — they come back as '
     + 'skipped and need a manual reset later.',
     {

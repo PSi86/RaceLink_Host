@@ -82,6 +82,7 @@ describe('taskSummary', () => {
     expect(summary('channel_scan', { summary: { channels: 1, responders_total: 5 } })).toBe('5 answered on 1 channel')
     expect(summary('clear_master_persist', { cleared: ['a'], skipped: [{}], failed: [] })).toBe('1 released, 1 did not answer')
     expect(summary('special_config', { mac: 'M1', key: 'bri', value: 30 })).toBe('confirmed')
+    expect(summary('forget_master', { mac: 'M1' })).toBe('confirmed')
     expect(summary('fwupdate', { x: 1 })).toBeUndefined()
   })
   it('counts every device of a channel change once', () => {

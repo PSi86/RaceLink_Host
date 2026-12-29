@@ -15,8 +15,10 @@ import { apiPost } from '@/api/client'
 import { useDevicesStore } from '@/stores/devices'
 import { useGatewayStore } from '@/stores/gateway'
 import { useNodeConfigStore, type NodeConfigCommand } from '@/stores/node_config'
+import { taskEnd } from '@/composables/useTaskEnd'
 import { useToast } from '@/composables/useToast'
 import { useConfirm } from '@/composables/useConfirm'
+import type { TaskSnapshot } from '@/api/types'
 
 const devices = useDevicesStore()
 const gateway = useGatewayStore()
@@ -74,6 +76,7 @@ async function onSend() {
 
   const mac = Array.from(devices.selected)[0]!
   submitting.value = true
+  const before = gateway.task?.id
   try {
     const r = await apiPost('/api/config', {
       mac,
@@ -86,6 +89,13 @@ async function onSend() {
     }
     if (!r?.ok) {
       toast.error(`CONFIG failed: ${r?.error || 'unknown'}`)
+      return
+    }
+    if (r.task) {
+      // The node confirms its steps, and the header shows them.
+      const task = await taskEnd(r.task as TaskSnapshot, before)
+      if (task?.state === 'done') toast.show(`${cmd.label}: confirmed by the device.`)
+      else if (task) toast.error(`${cmd.label}: ${String(task.last_error).replace(/^RuntimeError: /, '')}`)
       return
     }
     toast.show(`Sent ${cmd.label}.`)

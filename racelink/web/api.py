@@ -46,7 +46,7 @@ from ..domain.network_boundary import (
     validate_network_kind_match,
     validate_scene_scope_consistency,
 )
-from ..domain.node_config import serialize_node_config_schema
+from ..domain.node_config import OPT_FORGET_MASTER, OPT_FORGET_MASTER_OLD, serialize_node_config_schema
 from ..services.config_backup_service import ConfigBackupError
 from ..services import OTAWorkflowService, SpecialsService
 from ..services.group_change_gate import CHANGE_REFUSED
@@ -89,6 +89,12 @@ def _sse_refresh(ctx, scopes) -> None:
     if not what:
         return
     ctx.sse.broadcast("refresh", {"what": what})
+
+
+def _store_devices(ctx) -> None:
+    """Save which devices have confirmed their group, and show it on the page."""
+    ctx.rl_instance.save_to_db({"manual": True}, scopes={state_scope.NONE})
+    _sse_refresh(ctx, {state_scope.DEVICES})
 
 
 def _apply_device_meta_updates(
@@ -1144,14 +1150,13 @@ def register_api_routes(bp, ctx):
         this is a "prepare for the swap" action, not a recovery one:
         after the gateway is gone, the nodes need a physical reset.
 
-        ``forget_master`` (default false) additionally sends option 0x80,
-        which drops the already-learned MAC instead of only disabling the
-        persistence. Devices that are offline are reported as skipped —
-        they keep their pin and will need the manual route.
+        A released node still listens only to its gateway until it restarts.
+        ``forget_master`` (default false) ends that at once, see
+        ``RaceLink_Host.forgetMaster``. Devices that are offline are
+        reported as skipped — they keep their pin and will need the manual
+        route.
         """
-        from ..domain.node_config import (
-            OPT_FORGET_MASTER, OPT_MAC_FILTER_PERSIST,
-        )
+        from ..domain.node_config import OPT_MAC_FILTER_PERSIST
         from ..transport import mac_last3_from_hex
 
         rl = ctx.rl_instance
@@ -1212,14 +1217,17 @@ def register_api_routes(bp, ctx):
                         skipped.append({"mac": mac, "reason": "no ack (offline?)"})
                         continue
                     if forget_master:
-                        cfg_service.send_config(
-                            OPT_FORGET_MASTER, data0=1,
-                            recv3=recv3, wait_for_ack=True, on_wait=on_wait,
-                        )
+                        try:
+                            rl.forgetMaster(dev, on_wait=on_wait)
+                        except RuntimeError as ex:
+                            failed.append({"mac": mac, "error": str(ex)})
+                            continue
                     cleared.append(mac)
                 except Exception as ex:
                     logger.exception("clear-master-persist failed for %s", mac)
                     failed.append({"mac": mac, "error": f"{type(ex).__name__}: {ex}"})
+            if forget_master:
+                _store_devices(ctx)
             _sse_refresh(ctx, {state_scope.DEVICES})
             return {
                 "ok": not failed,
@@ -2840,7 +2848,22 @@ def register_api_routes(bp, ctx):
             # of being silently translated to "invalid option/data".
             return jsonify({"ok": False, "error": "invalid option/data"}), 400
 
-        if option not in {0x01, 0x03, 0x04, 0x80, 0x81}:
+        if option in (OPT_FORGET_MASTER, OPT_FORGET_MASTER_OLD):
+            dev = ctx.rl_instance.getDeviceFromAddress(macs[0])
+            if dev is None:
+                return jsonify({"ok": False, "error": "unknown device"}), 404
+
+            def do_forget():
+                try:
+                    ctx.rl_instance.forgetMaster(dev, on_wait=ctx.tasks.wait_reporter())
+                finally:
+                    _store_devices(ctx)
+                return {"mac": dev.addr}
+
+            task = ctx.tasks.start("forget_master", do_forget, meta={"mac": dev.addr})
+            return jsonify({"ok": True, "task": task}) if task else ctx.tasks.busy_response()
+
+        if option not in {0x01, 0x03, 0x04, 0x81}:
             return jsonify({"ok": False, "error": "unknown config option"}), 400
 
         try:
