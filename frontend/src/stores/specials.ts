@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia'
-import { computed, ref } from 'vue'
+import { computed, ref, toRaw } from 'vue'
 
 import { apiGet, apiPost } from '@/api/client'
 import type {
@@ -9,7 +9,12 @@ import type {
   SpecialOptionMeta,
   SpecialsConfig,
   SpecialsResponse,
+  TaskSnapshot,
 } from '@/api/types'
+import { taskEnd } from '@/composables/useTaskEnd'
+import { useToast } from '@/composables/useToast'
+import { useDevicesStore } from '@/stores/devices'
+import { useGatewayStore } from '@/stores/gateway'
 
 export interface DeviceSpecial {
   capKey: string
@@ -27,16 +32,11 @@ export type LiveValue = number | { start: number; stop: number }
  *  ``loading`` shows a spinner during the on-open read pass; ``ok``
  *  renders the value (and lets the row compare against the host-stored
  *  value to decide whether to show the divergence badge); ``error``
- *  shows a "Retry" affordance; ``saving`` is the iteration-6
- *  post-Save transient — the device ACK'd the new value and the
- *  optimistic cache holds it, but ``dev.specials`` hasn't caught up
- *  yet (SSE refresh pending). The row shows an activity spinner
- *  during this window so a brief stale-divergence flicker doesn't
- *  irritate the operator. The status flips to ``ok`` automatically
- *  once ``dev.specials[key]`` matches the saved value, with a 3s
- *  watchdog fallback. */
+ *  shows a "Retry" affordance; ``saving`` means that the value is
+ *  being sent and the device has not confirmed it yet; ``unconfirmed``
+ *  that it never did. Only ``ok`` says something about the device. */
 export interface LiveEntry {
-  status: 'loading' | 'ok' | 'error' | 'saving'
+  status: 'loading' | 'ok' | 'error' | 'saving' | 'unconfirmed'
   value?: LiveValue
   error?: string
 }
@@ -140,19 +140,6 @@ export const useSpecialsStore = defineStore('specials', () => {
     return liveValues.value[_liveKey(addr, key)]
   }
 
-  /** Flip a live entry's status from ``saving`` to ``ok`` while
-   *  preserving its value. No-op if the entry is missing or in any
-   *  other status. Called by the row component when ``dev.specials``
-   *  catches up to the just-saved value, and by the watchdog timer
-   *  in :func:`sendOption` as a safety net. */
-  function markLiveOk(addr: string, key: string): void {
-    const k = _liveKey(addr, key)
-    const entry = liveValues.value[k]
-    if (entry?.status === 'saving') {
-      liveValues.value[k] = { status: 'ok', value: entry.value }
-    }
-  }
-
   /** Send an option (the row's "Save" button).
    *
    *  Accepts either a scalar (1- or 2-byte WLED/STARTBLOCK options) or
@@ -160,23 +147,10 @@ export const useSpecialsStore = defineStore('specials', () => {
    *  (segment geometry). Mirrors the wire shape declared in the
    *  schema; the host packs the appropriate ``data0..3`` bytes.
    *
-   *  **No post-save re-read on the wire.** The host-side route only
-   *  runs its persistence path after the device's ``OPC_CONFIG`` ACK
-   *  arrived — so a successful HTTP response implies the device has
-   *  the value. Firing a follow-up ``OPC_GET_CONFIG`` would only
-   *  duplicate that confirmation while racing the in-flight write.
-   *
-   *  **Optimistic live-cache update with ``saving`` transient.** On
-   *  success we mirror ``value`` into ``liveValues[<addr>::<key>]``
-   *  with status ``saving`` (iteration-6 UX fix). The row component
-   *  renders an activity spinner (no ⚠ badge, no Push/Import
-   *  buttons) until ``dev.specials[key]`` catches up via SSE
-   *  refresh — typically ~500 ms. Without the ``saving`` transient
-   *  the row would briefly show "device: <new> ⚠" between the HTTP
-   *  return (~50 ms) and the SSE arrival, which irritated operators.
-   *  A 3 s watchdog fallback flips ``saving`` → ``ok`` even if the
-   *  SSE never arrives (defensive: covers task failures where the
-   *  HTTP response was ``ok: true`` but the wire side errored).
+   *  The answer to the request only says that the host has started to
+   *  send it, which can take 18 s with a silent device. The value counts
+   *  as that of the device when the task is done, because then the device
+   *  has confirmed it. So no further question is needed.
    */
   async function sendOption(
     option: SpecialOptionMeta,
@@ -184,6 +158,7 @@ export const useSpecialsStore = defineStore('specials', () => {
   ): Promise<{ ok: boolean; error?: string; busy?: boolean }> {
     const dev = currentDevice.value
     if (!dev) return { ok: false, error: 'no device' }
+    const before = useGatewayStore().task.id
     const r = await apiPost('/api/specials/config', {
       mac: dev.addr,
       key: option.key,
@@ -195,19 +170,36 @@ export const useSpecialsStore = defineStore('specials', () => {
       busy: Boolean(r?.busy),
     }
     if (out.ok) {
-      // Direct property mutation — same pattern as readOption (the
-      // ref<Record<…>> proxy tracks property add/set). Avoids the
-      // spread-and-replace race with any in-flight readOption.
-      const addr = dev.addr
-      const key = option.key
-      liveValues.value[_liveKey(addr, key)] = { status: 'saving', value }
-      // Watchdog: if the SSE-driven dev.specials update never arrives
-      // (task failure, network glitch), the row would otherwise
-      // spin forever. After 3 s flip to ``ok`` so any genuine
-      // divergence becomes visible.
-      window.setTimeout(() => markLiveOk(addr, key), 3000)
+      void followSave(dev, option, value, r.task as TaskSnapshot, before)
     }
     return out
+  }
+
+  async function followSave(
+    dev: Device,
+    option: SpecialOptionMeta,
+    value: LiveValue,
+    started: TaskSnapshot,
+    before: number | undefined,
+  ): Promise<void> {
+    const k = _liveKey(dev.addr, option.key)
+    const saving: LiveEntry = { status: 'saving', value }
+    // Direct property mutation, see readOption.
+    liveValues.value[k] = saving
+    const task = await taskEnd(started, before)
+    const confirmed = task?.state === 'done'
+    if (confirmed) {
+      // The host has stored it. Without this the row would show the value of
+      // before next to the new one of the device.
+      const devices = useDevicesStore()
+      await devices.load()
+      rebindFromDevices(devices.devices)
+    } else {
+      useToast().error(`${dev.name || dev.addr} did not confirm "${option.label}". The host keeps the value of before.`)
+    }
+    // Closed, or read again in the meantime?
+    if (toRaw(liveValues.value[k]) !== saving) return
+    liveValues.value[k] = confirmed ? { status: 'ok', value } : { status: 'unconfirmed' }
   }
 
   /** Read one option's current device-side value via ``OPC_GET_CONFIG``.
@@ -337,7 +329,6 @@ export const useSpecialsStore = defineStore('specials', () => {
     close,
     setActiveTab,
     liveEntry,
-    markLiveOk,
     sendOption,
     readOption,
     readActiveTab,

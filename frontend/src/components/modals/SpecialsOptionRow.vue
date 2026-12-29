@@ -24,16 +24,20 @@ import { computed, ref, watch } from 'vue'
 import { Button } from '@/components/ui/button'
 import RlNumberInput from '@/components/forms/RlNumberInput.vue'
 import { RlSpecialVarInput } from '@/components/forms'
+import WaitBar from '@/components/WaitBar.vue'
+import { useGatewayStore } from '@/stores/gateway'
 import { useSpecialsStore } from '@/stores/specials'
 import { useToast } from '@/composables/useToast'
 import type { Device, SpecialOptionMeta } from '@/api/types'
 import type { LiveValue } from '@/stores/specials'
+import { waitText } from '@/utils/taskWait'
 
 const props = defineProps<{
   option: SpecialOptionMeta
   device: Device
 }>()
 
+const gateway = useGatewayStore()
 const specials = useSpecialsStore()
 const toast = useToast()
 
@@ -81,17 +85,6 @@ const watchSources = computed(() => {
   ]
 })
 
-function liveValueMatchesDev(liveValue: LiveValue | undefined): boolean {
-  if (liveValue === undefined) return false
-  if (isPair.value) {
-    if (typeof liveValue !== 'object') return false
-    const dev = readPair()
-    return dev.start === liveValue.start && dev.stop === liveValue.stop
-  }
-  if (typeof liveValue !== 'number') return false
-  return readScalar() === liveValue
-}
-
 watch(
   watchSources,
   () => {
@@ -99,15 +92,6 @@ watch(
       draftPair.value = readPair()
     } else {
       draftScalar.value = readScalar()
-    }
-    // Iteration-6: post-Save transient resolution. After ``sendOption``
-    // the store sets ``liveValues[k] = {status: 'saving', value}``;
-    // this watcher fires when ``dev.specials[key]`` updates via SSE.
-    // If the dev value now matches the saved value, transition to
-    // ``ok`` so the spinner clears and the matched-checkmark renders.
-    const entry = specials.liveEntry(props.device.addr, props.option.key)
-    if (entry?.status === 'saving' && liveValueMatchesDev(entry.value)) {
-      specials.markLiveOk(props.device.addr, props.option.key)
     }
   },
   { immediate: true },
@@ -229,7 +213,15 @@ async function onRetryRead() {
   await specials.readOption(props.option)
 }
 
-const inputsDisabled = computed(() => submitting.value !== 'idle')
+const saving = computed(() => live.value?.status === 'saving')
+/** What the host waits for while this value is being sent. */
+const saveWait = computed(() => {
+  const t = gateway.task
+  const mine = saving.value && t.name === 'special_config' && t.meta.mac === props.device.addr && t.meta.key === props.option.key
+  return mine ? t.waits?.[0] : undefined
+})
+
+const inputsDisabled = computed(() => submitting.value !== 'idle' || saving.value)
 </script>
 
 <template>
@@ -275,7 +267,7 @@ const inputsDisabled = computed(() => submitting.value !== 'idle')
       />
 
       <Button variant="brand" type="button" size="sm" :disabled="inputsDisabled" @click="onSave">
-        {{ submitting === 'save' ? 'Saving…' : 'Save' }}
+        {{ submitting === 'save' || saving ? 'Saving…' : 'Save' }}
       </Button>
     </div>
 
@@ -295,17 +287,16 @@ const inputsDisabled = computed(() => submitting.value !== 'idle')
           </Button>
         </template>
         <template v-else-if="live.status === 'saving'">
-          <!-- Iteration-6: post-Save transient. Spin a circular
-               indicator beside the saved value until ``dev.specials``
-               catches up via SSE. No ⚠ badge, no Push/Import buttons
-               during this brief window so the operator isn't told
-               about a divergence that's about to resolve itself. -->
-          <span
-            class="inline-block h-3.5 w-3.5 animate-spin rounded-full border-2 border-current border-t-transparent text-muted-foreground"
-            role="status"
-            aria-label="Saving"
-          />
-          <span class="text-muted-foreground">device: {{ formatValue(live.value) }}</span>
+          <span class="text-muted-foreground" role="status">{{ saveWait ? waitText(saveWait) : 'Sending…' }}</span>
+          <WaitBar v-if="saveWait" class="w-28" :wait="saveWait" />
+        </template>
+        <template v-else-if="live.status === 'unconfirmed'">
+          <span class="text-amber-500" title="The host keeps the value of before. The device may have either.">
+            not confirmed by the device
+          </span>
+          <Button type="button" size="sm" variant="secondary" :disabled="inputsDisabled" @click="onRetryRead">
+            Read device
+          </Button>
         </template>
         <template v-else-if="hasDivergence">
           <span class="text-amber-500" :title="`host: ${hostValueText}`">
