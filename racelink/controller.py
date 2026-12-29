@@ -15,16 +15,16 @@ from racelink.domain import (
     RL_Network,
     build_specials_state,
     create_device,
+    group_exists,
     state_scope,
 )
-from racelink.domain.group_numbers import group_exists
-from racelink.services.group_change_gate import GroupChangeGate
 from racelink.services import (
     ConfigService,
     ControlService,
     DiscoveryService,
     FadeService,
     GatewayService,
+    GroupChangeGate,
     GroupRestoreService,
     OnboardingService,
     StartblockService,
