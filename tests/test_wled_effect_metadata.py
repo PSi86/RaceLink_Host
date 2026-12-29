@@ -5,11 +5,16 @@ directly from wled00/FX.cpp, plus the integration points that expose slot info
 to the WebUI (``_normalize_select_options``).
 """
 
+import pathlib
+import tempfile
 import unittest
 
-from gen_wled_metadata import parse_fx_metadata, parse_palette_color_rule
+from gen_wled_metadata import _collect_fx, parse_fx_metadata, parse_palette_color_rule
 from racelink.domain.specials import _normalize_select_options, serialize_rl_preset_editor_schema
+from racelink.domain.wled_deterministic import WLED_DETERMINISTIC_EFFECT_IDS
+from racelink.domain.wled_effects import WLED_EFFECTS
 from racelink.domain.wled_palette_color_rules import WLED_PALETTE_COLOR_RULES
+from racelink.domain.wled_palettes import WLED_PALETTES
 
 
 class ParseFxMetadataTests(unittest.TestCase):
@@ -121,6 +126,50 @@ class ParseFxMetadataTests(unittest.TestCase):
         self.assertFalse(slots["check2"]["used"])
         self.assertEqual(slots["check3"]["label"], "Smooth")
         self.assertTrue(slots["palette"]["used"])
+
+
+class CollectEffectsTests(unittest.TestCase):
+    """The list of effects as it is read from WLED's source."""
+
+    def _collect(self, fx_h, fx_cpp):
+        with tempfile.TemporaryDirectory() as folder:
+            source = pathlib.Path(folder, "wled00")
+            source.mkdir()
+            (source / "FX.h").write_text(fx_h, encoding="utf-8")
+            (source / "FX.cpp").write_text(fx_cpp, encoding="utf-8")
+            return {idx: (label, slots) for idx, label, slots in _collect_fx(pathlib.Path(folder))}
+
+    def test_an_effect_with_a_comment_behind_its_number(self):
+        """29 effects of WLED 16.0.1 were missing in the editor."""
+        found = self._collect(
+            "#define FX_MODE_SCAN                   10\n"
+            "#define FX_MODE_DUAL_SCAN              11  // candidate for removal (use Scan)\n"
+            "#define FX_MODE_TETRIX                 44  //was Merry Christmas prior to 0.12.0\n",
+            'static const char _data_FX_MODE_DUAL_SCAN[] PROGMEM = "Scan Dual@!,# of dots;!,!,!;!";\n')
+        self.assertEqual({idx: label for idx, (label, _slots) in found.items()},
+                         {10: "Scan", 11: "Scan Dual", 44: "Tetrix"})
+
+    def test_the_number_of_meteors_is_not_offered(self):
+        """WLED puts it back to one unless a hidden value comes with it."""
+        found = self._collect(
+            "#define FX_MODE_METEOR 76\n#define FX_MODE_OTHER 77\n",
+            '_data_FX_MODE_METEOR[] PROGMEM = "Meteor@!,Trail,# of Meteors,,,Gradient,Slow,Smooth;;!;1;c1=0,c3=1";\n'
+            '_data_FX_MODE_OTHER[] PROGMEM = "Other@!,Trail,# of others;;!;1";\n')
+        self.assertFalse(found[76][1]["custom1"]["used"])
+        self.assertEqual(found[76][1]["check2"]["label"], "Slow")
+        self.assertTrue(found[77][1]["custom1"]["used"])
+
+    def test_every_effect_marked_as_synchronous_can_be_chosen(self):
+        offered = {int(effect["value"]) for effect in WLED_EFFECTS}
+        self.assertEqual(WLED_DETERMINISTIC_EFFECT_IDS - offered, set())
+
+    def test_the_list_belongs_to_wled_16_1(self):
+        labels = {effect["value"]: effect["label"] for effect in WLED_EFFECTS}
+        self.assertEqual([labels.get(n) for n in ("14", "37", "221", "222")],
+                         ["Theater Rainbow", "Chase 2", "Morse Code", "Xmas Twinkle"])
+        meteor = next(effect for effect in WLED_EFFECTS if effect["value"] == "76")
+        self.assertFalse(meteor["slots"]["custom1"]["used"])
+        self.assertIn({"value": "72", "label": "Fireworks"}, WLED_PALETTES)
 
 
 class NormalizeSelectOptionsTests(unittest.TestCase):

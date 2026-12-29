@@ -3,7 +3,7 @@
 wled_palette_color_rules.py from WLED source.
 
 Reads:
-- <WLED>/wled00/FX.h            -- FX_MODE_* IDs (0..219)
+- <WLED>/wled00/FX.h            -- FX_MODE_* IDs
 - <WLED>/wled00/FX.cpp          -- _data_FX_MODE_*[] PROGMEM strings (display name + slot metadata)
 - <WLED>/wled00/FX_fcn.cpp      -- JSON_palette_names[] string literal
 - <WLED>/wled00/data/index.js   -- updateSelectedPalette() palette->color-slot rule
@@ -42,7 +42,12 @@ from typing import Dict, List, Tuple
 
 DEFAULT_WLED_DIR = r"C:\Users\psima\Dev\WLED LoRa\WLED"
 
-_FX_ID_RE = re.compile(r"^#define\s+FX_MODE_(\w+)\s+(\d+)\s*$", re.M)
+_FX_ID_RE = re.compile(r"^#define\s+FX_MODE_(\w+)\s+(\d+)[ \t]*(?://.*)?$", re.M)
+# Controls WLED ignores unless a hidden value comes with them, which the host
+# does not send. mode_meteor sets custom1 to 0 while custom3 is not 1, so that
+# older settings keep showing one meteor. Those of the host cannot be told from
+# them: an unused control is stored with its default value.
+_WITHOUT_EFFECT = frozenset({("METEOR", "custom1")})
 # Capture the full metadata payload (incl. "@..." slot spec), not just the name.
 _FX_DATA_RE = re.compile(
     r'_data_FX_MODE_(\w+)\[\]\s*PROGMEM\s*=\s*"([^"]*)"',
@@ -147,7 +152,10 @@ def _collect_fx(wled: pathlib.Path) -> List[Tuple[int, str, Dict[str, dict]]]:
         stem = m.group(1)
         raw = m.group(2)
         if raw:
-            meta[stem] = parse_fx_metadata(raw)
+            label, slots = meta[stem] = parse_fx_metadata(raw)
+            for field in slots:
+                if (stem, field) in _WITHOUT_EFFECT:
+                    slots[field] = {"used": False, "label": None}
 
     # Default slots (everything unused) for effects that have no _data_ entry.
     empty_slots = {name: {"used": False, "label": None} for name in _ALL_SLOT_FIELDS}
