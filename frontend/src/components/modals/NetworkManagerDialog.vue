@@ -32,6 +32,7 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog'
 import { Button } from '@/components/ui/button'
+import TaskProgress from '@/components/TaskProgress.vue'
 import NetworkKindIcon from '@/components/NetworkKindIcon.vue'
 import { apiDelete, apiGet, apiPost, apiPut } from '@/api/client'
 import { channelNumber, networkUpdateBody } from '@/lib/networkUpdate'
@@ -291,7 +292,7 @@ async function onSave() {
       toast.error(`Migration failed to start: ${migrateRes?.error || 'unknown'}`)
       return
     }
-    toast.show('Migration started — watch the master bar for progress.')
+    toast.show('Migration started.')
   } finally {
     submitting.value = false
   }
@@ -406,7 +407,7 @@ async function onReleaseMasterPersist() {
       {},
     )) as { ok?: boolean; error?: string }
     if (res.ok) {
-      toast.show('Releasing devices — watch the task bar for the result.')
+      toast.show('Releasing devices…')
     } else {
       toast.error(`Release failed: ${res.error || 'unknown'}`)
     }
@@ -1027,6 +1028,8 @@ function close() {
           <div v-else class="mt-2 text-muted-foreground">No snapshots yet.</div>
         </div>
       </div>
+
+      <TaskProgress :names="['rf_migration', 'clear_master_persist']" />
 
       <DialogFooter>
         <Button variant="ghost" type="button" @click="close">Close</Button>

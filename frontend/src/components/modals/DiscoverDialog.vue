@@ -7,7 +7,6 @@
  * operator picks devices and a group in the result list.
  */
 import { computed, reactive, ref, watch } from 'vue'
-import { until } from '@vueuse/core'
 
 import {
   Dialog,
@@ -18,6 +17,7 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog'
 import { Button } from '@/components/ui/button'
+import TaskProgress from '@/components/TaskProgress.vue'
 import WaitRow from '@/components/WaitRow.vue'
 import { apiPost } from '@/api/client'
 import type { DiscoverResult, FoundDevice, TaskSnapshot } from '@/api/types'
@@ -27,6 +27,7 @@ import { useGatewayStore } from '@/stores/gateway'
 import { useNetworksStore } from '@/stores/networks'
 import { useToast } from '@/composables/useToast'
 import { useTaskNavigationGuard } from '@/composables/useTaskNavigationGuard'
+import { taskEnd } from '@/composables/useTaskEnd'
 import { useTaskWaits } from '@/composables/useTaskWaits'
 import {
   assignState,
@@ -86,19 +87,6 @@ function reset() {
   newGroupName.value = ''
 }
 
-/** Wait for a task. Returns null when another one has taken its place, or the
- *  host has restarted. ``before`` is the id of the task before it: the page may
- *  still have that one when the answer to the request is there. */
-async function finished(started: TaskSnapshot, before: number | undefined): Promise<TaskSnapshot | null> {
-  let seen = false
-  const task = await until(() => gateway.task).toMatch((t) => {
-    if (t.id !== started.id) return seen || t.id !== before
-    seen = true
-    return t.state !== 'running'
-  })
-  return task.id === started.id ? (task as TaskSnapshot) : null
-}
-
 async function onSearch() {
   reset()
   searching.value = true
@@ -109,7 +97,7 @@ async function onSearch() {
       searchError.value = r?.busy ? 'Another task is running. Try again shortly.' : String(r?.error || 'unknown error')
       return
     }
-    const task = await finished(r.task as TaskSnapshot, before)
+    const task = await taskEnd(r.task as TaskSnapshot, before)
     if (task?.state === 'done' && task.result) {
       // The table shows the groups the host has now, not those of before.
       await Promise.allSettled([devices.load(), groups.load()])
@@ -219,7 +207,7 @@ async function onApply() {
     }
     for (const mac of macs) applied.set(mac, to)
     selected.value = new Set()
-    await finished(r.task as TaskSnapshot, before)
+    await taskEnd(r.task as TaskSnapshot, before)
     await Promise.allSettled([devices.load(), groups.load()])
   } finally {
     assigning.value = false
@@ -370,6 +358,7 @@ function close() {
               {{ assigning ? 'Applying…' : 'Apply' }}
             </Button>
           </div>
+          <TaskProgress v-if="assigning" :names="['bulk_set_group']" />
           <p v-if="obstacle && selected.size > 0 && target !== null" class="text-amber-400">{{ obstacle }}</p>
         </template>
 

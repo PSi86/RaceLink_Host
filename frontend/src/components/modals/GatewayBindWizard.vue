@@ -65,12 +65,14 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog'
 import { Button } from '@/components/ui/button'
+import TaskProgress from '@/components/TaskProgress.vue'
 import NewNetworkFields from '@/components/modals/NewNetworkFields.vue'
 import { useGatewayStore } from '@/stores/gateway'
 import { useGatewaysStore } from '@/stores/gateways'
 import { useNetworksStore } from '@/stores/networks'
 import { useToast } from '@/composables/useToast'
 import { useUiBus } from '@/composables/useUiBus'
+import { taskSummary } from '@/utils/taskProgress'
 import type { GatewayBindRecord, RfConfig } from '@/api/types'
 
 const gateway = useGatewayStore()
@@ -573,7 +575,7 @@ watch(
         ok,
         message: ok
           ? 'Migration complete — gateway and devices are on the host\'s settings.'
-          : `Migration finished with errors: ${String(result.error || 'see task result')}`,
+          : `Migration finished with errors: ${taskSummary(gateway.task) || 'see task result'}`,
       }
       step.value = ok ? 'done' : 'error'
       // Refresh bind state so the store flips this gateway out of
@@ -724,30 +726,7 @@ async function submitUnbound() {
         </div>
 
         <div v-if="step === 'migrating'" class="mt-3 rounded-md border border-border p-3">
-          <div class="flex items-center justify-between text-xs text-muted-foreground">
-            <span>Phase</span>
-            <span class="font-mono">{{ gateway.task.meta?.stage || 'INIT' }}</span>
-          </div>
-          <div
-            v-if="typeof gateway.task.meta?.index === 'number' && typeof gateway.task.meta?.total === 'number'"
-            class="mt-2"
-          >
-            <div class="flex items-center justify-between text-xs text-muted-foreground">
-              <span>Device</span>
-              <span class="font-mono">{{ gateway.task.meta.index }} / {{ gateway.task.meta.total }}</span>
-            </div>
-            <div class="mt-1 h-2 w-full overflow-hidden rounded bg-card">
-              <div
-                class="h-full bg-amber-500 transition-all"
-                :style="{ width: gateway.task.meta.total > 0
-                  ? `${Math.min(100, Math.round((gateway.task.meta.index / gateway.task.meta.total) * 100))}%`
-                  : '0%' }"
-              ></div>
-            </div>
-          </div>
-          <div v-if="gateway.task.meta?.addr" class="mt-2 text-xs text-muted-foreground">
-            Current device: <span class="font-mono">{{ gateway.task.meta.addr }}</span>
-          </div>
+          <TaskProgress :names="['rf_migration']" />
         </div>
 
         <div

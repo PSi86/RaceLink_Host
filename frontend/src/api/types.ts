@@ -59,8 +59,18 @@ export interface TaskMeta {
   index?: number
   total?: number
   addr?: string | null
+  /** The device of the step, in tasks that change settings. */
+  mac?: string | null
+  /** The node setting that is being saved. */
+  key?: string
   groupId?: number | null
   message?: string | null
+  /** Looking for devices after a change: how many have been found. */
+  found?: number
+  wanted?: number
+  // Channel scan
+  channel_id?: number | null
+  name?: string | null
   // Discover / status / firmware / preset-download specifics
   selectionCount?: number
   targetGroupId?: number | null
@@ -86,14 +96,19 @@ export interface TaskMeta {
   baseUrl?: string
 }
 
-/** What a search waits for on one gateway. */
+/** What a task waits for on one gateway. */
 export interface TaskWait {
   gateway_id: string
-  /** The question is repeated until no further device answers. */
+  /** Who is there; the known devices; one device has to answer; a restart gets
+   *  its time. */
+  kind: 'search' | 'status' | 'reply' | 'restart'
+  /** How often the question has been sent, and how often it is at most. */
   round: number
   rounds: number
   /** Different devices so far, over all rounds. */
   answered: number
+  /** How many are asked. Null when nobody can know. */
+  expected: number | null
   /** The round ends after ``remaining_s`` of ``window_s`` unless a further
    *  answer arrives. Worked out by the host for every snapshot. Null while the
    *  question is being sent and when the search is done. */
@@ -120,7 +135,7 @@ export interface TaskSnapshot {
    *  offset on the firmware-update timer). Null until the task is
    *  started. Frozen at the final value when state is ``done``/``error``. */
   elapsed_s?: number | null
-  /** Only searches report this (discover, channel scan). */
+  /** Empty when the task waits for nothing that ends by itself. */
   waits?: TaskWait[]
   rx_replies?: number
   rx_window_events?: number

@@ -7,10 +7,11 @@ import WaitRow from '@/components/WaitRow.vue'
 import { useTaskWaits } from '@/composables/useTaskWaits'
 import { useGatewayStore } from '@/stores/gateway'
 import { useGatewaysStore } from '@/stores/gateways'
-import { waitAnimation, waitText } from './taskWait'
+import { longestWait, waitAnimation, waitText } from './taskWait'
 
 const wait = (w: Partial<TaskWait>): TaskWait => ({
-  gateway_id: 'AA', round: 1, rounds: 3, answered: 0, window_s: 2, remaining_s: 2, done: false, ...w,
+  gateway_id: 'AA', kind: 'search', round: 1, rounds: 3, answered: 0, expected: null,
+  window_s: 2, remaining_s: 2, done: false, ...w,
 })
 const sending = { window_s: null, remaining_s: null }
 
@@ -24,6 +25,36 @@ describe('waitText', () => {
     expect(waitText(wait({ answered: 5, round: 2 }))).toBe('5 answered, asking again')
     expect(waitText(wait({ answered: 5, round: 2, done: true, ...sending }))).toBe('5 answered')
     expect(waitText(wait({ done: true, ...sending }))).toBe('No answer')
+  })
+  it('counts the attempts of a message to one device', () => {
+    const reply = (w: Partial<TaskWait>) => waitText(wait({ kind: 'reply', window_s: 6, ...w }))
+    expect(reply(sending)).toBe('Sending…')
+    expect(reply({})).toBe('Waiting for the answer, attempt 1 of 3')
+    expect(reply({ round: 2 })).toBe('No answer yet, attempt 2 of 3')
+    expect(reply({ rounds: 1 })).toBe('Waiting for the answer')
+  })
+  it('says how many of the known devices have answered', () => {
+    const status = (w: Partial<TaskWait>) => waitText(wait({ kind: 'status', rounds: 2, expected: 5, ...w }))
+    expect(status({ window_s: 1.75 })).toBe('No answer yet, waiting up to 1.8 s')
+    expect(status({ answered: 3 })).toBe('3 of 5 answered, waiting for more')
+    expect(status({ answered: 3, round: 2 })).toBe('3 of 5 answered, asking the others again')
+    expect(status({ answered: 0, round: 2 })).toBe('0 of 5 answered, asking the others again')
+    expect(status({ answered: 0, round: 2, done: true, ...sending })).toBe('0 of 5 answered')
+  })
+  it('names the time for a restart', () => {
+    expect(waitText(wait({ kind: 'restart', rounds: 1, window_s: 4 }))).toBe('Restarting, gets 4 s')
+  })
+})
+
+describe('longestWait', () => {
+  it('is the gateway that ends the task', () => {
+    const [a, b, c] = [
+      wait({ gateway_id: 'A', remaining_s: 0.4 }), wait({ gateway_id: 'B', remaining_s: 1.5 }),
+      wait({ gateway_id: 'C', done: true, ...sending }),
+    ] as [TaskWait, TaskWait, TaskWait]
+    expect(longestWait([a, b, c])).toBe(b)
+    expect(longestWait([a, wait({ gateway_id: 'D', ...sending })])?.gateway_id).toBe('D')
+    expect(longestWait([c])).toBeUndefined()
   })
 })
 

@@ -31,7 +31,7 @@
 
 import { computed, nextTick, ref, watch } from 'vue'
 import draggable from 'vuedraggable'
-import { GripVertical, Loader2, Lock, Trash2, Undo2, X } from 'lucide-vue-next'
+import { GripVertical, Lock, Trash2, Undo2, X } from 'lucide-vue-next'
 
 import {
   Dialog,
@@ -42,6 +42,7 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog'
 import { Button } from '@/components/ui/button'
+import TaskProgress from '@/components/TaskProgress.vue'
 import { useGroupsStore } from '@/stores/groups'
 import { useDevicesStore } from '@/stores/devices'
 import { useScenesStore } from '@/stores/scenes'
@@ -174,28 +175,6 @@ const migrationTask = computed(() => {
   return null
 })
 const migrationRunning = computed(() => migrationTask.value?.state === 'running')
-// ``meta`` is replaced wholesale by each ``_progress`` payload on
-// the server, so post-start fields like ``message`` aren't present
-// in subsequent ticks. We fall back to a generic stage label when
-// the explicit message has rolled over.
-const migrationStage = computed<string>(
-  () => String(migrationTask.value?.meta?.stage ?? ''),
-)
-const migrationMessage = computed<string>(
-  () => String(migrationTask.value?.meta?.message ?? ''),
-)
-const migrationIndex = computed<number>(
-  () => Number(migrationTask.value?.meta?.index ?? 0),
-)
-const migrationTotal = computed<number>(
-  () => Number(migrationTask.value?.meta?.total ?? 0),
-)
-// Operator-facing one-liner combining message / stage / counter.
-const migrationLabel = computed<string>(() => {
-  if (migrationMessage.value) return migrationMessage.value
-  if (migrationStage.value) return `Migration: ${migrationStage.value}…`
-  return 'Migrating…'
-})
 
 // === Telling the devices (live SSE-driven) ===
 const transferTask = computed(() => (gateway.task?.name === 'transfer_groups' ? gateway.task : null))
@@ -769,11 +748,9 @@ const itemKey = (row: LayoutRow) => row.key
           answers.
         </p>
 
+        <TaskProgress :names="['transfer_groups']" />
+
         <div class="flex items-center justify-end gap-2">
-          <span v-if="transferring" class="flex min-w-0 flex-auto items-center gap-2 text-xs" role="status">
-            <Loader2 class="h-4 w-4 shrink-0 animate-spin text-accent" />
-            Telling the devices: {{ transferTask?.meta?.index ?? 0 }} / {{ transferTask?.meta?.total ?? 0 }}
-          </span>
           <Button type="button" variant="secondary" :disabled="applying || !isDirty" @click="startDraft">
             Reset
           </Button>
@@ -843,25 +820,7 @@ const itemKey = (row: LayoutRow) => row.key
             </Button>
           </div>
 
-          <!-- Live progress panel — visible while OUR migration task
-               is running on the server. Stage + index/total come
-               straight from the TaskManager snapshot the SSE channel
-               keeps in sync. -->
-          <div
-            v-if="migrationRunning"
-            class="mt-3 flex items-center gap-2 rounded-md border border-accent/30 bg-accent/10 p-2 text-xs"
-            role="status"
-            aria-live="polite"
-          >
-            <Loader2 class="h-4 w-4 shrink-0 animate-spin text-accent" />
-            <span class="min-w-0 flex-auto truncate">{{ migrationLabel }}</span>
-            <span
-              v-if="migrationTotal > 0"
-              class="shrink-0 tabular-nums text-muted-foreground"
-            >
-              {{ migrationIndex }} / {{ migrationTotal }}
-            </span>
-          </div>
+          <TaskProgress class="mt-3" :names="['migrate_groups_to_network']" />
 
           <!-- Offline-block fallback panel. Server returns the list
                of offline macs; offer Skip / Force to retry without

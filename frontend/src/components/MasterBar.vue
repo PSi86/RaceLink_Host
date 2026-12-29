@@ -4,6 +4,11 @@ import { computed, ref } from 'vue'
 import { useGatewayStore } from '@/stores/gateway'
 import { useGatewaysStore } from '@/stores/gateways'
 import type { GatewayBindRecord, MasterStateName, MasterSnapshot } from '@/api/types'
+import StepBar from '@/components/StepBar.vue'
+import WaitBar from '@/components/WaitBar.vue'
+import { useTaskProgress } from '@/composables/useTaskProgress'
+import { taskSummary, taskTitle } from '@/utils/taskProgress'
+import { longestWait } from '@/utils/taskWait'
 
 const gateway = useGatewayStore()
 const gateways = useGatewaysStore()
@@ -109,6 +114,10 @@ const detailParts = computed<string[]>(() => {
 
 const detailText = computed(() => detailParts.value.join(' · '))
 
+/** The step of the running task. The raw data stay readable as a tooltip. */
+const progress = useTaskProgress()
+const headWait = computed(() => longestWait(gateway.task.waits ?? []))
+
 const taskDetail = computed(() => {
   const t = gateway.task
   if (!t || t.state === 'idle' || !t.name) return ''
@@ -135,14 +144,8 @@ const taskDetail = computed(() => {
   const dur = t.started_ts && t.ended_ts ? Math.max(0, t.ended_ts - t.started_ts) : null
   const tail = dur !== null ? `(${dur.toFixed(1)}s)` : ''
   const err = t.last_error ? `err: ${t.last_error}` : ''
-  const s = t.result?.summary as string | { channels?: number; responders_total?: number } | undefined
-  const summary = typeof s === 'string'
-    ? s
-    : t.name === 'channel_scan' && s
-      ? `${s.responders_total} answered on ${s.channels} channel${s.channels === 1 ? '' : 's'}`
-      : ''
-  const res = summary || (t.result ? JSON.stringify(t.result) : '')
-  return [`${t.name} ${t.state}`, tail, err || res].filter(Boolean).join(' · ')
+  const res = taskSummary(t) || (t.result ? JSON.stringify(t.result) : '')
+  return [`${taskTitle(t.name) ?? t.name} ${t.state}`, tail, err || res].filter(Boolean).join(' · ')
 })
 
 const refreshBusy = ref(false)
@@ -184,6 +187,17 @@ async function onRefreshState() {
       no gateway
     </span>
     <span class="text-muted-foreground">{{ detailText }}</span>
-    <span class="ml-auto text-right text-muted-foreground">{{ taskDetail }}</span>
+    <div
+      v-if="progress"
+      class="ml-auto flex items-center gap-2 text-right text-muted-foreground"
+      role="status"
+      :title="taskDetail"
+    >
+      <span>{{ progress.title }}: {{ progress.text }}</span>
+      <StepBar v-if="progress.steps" class="w-28 shrink-0" :step="progress.step ?? 0" :steps="progress.steps" />
+      <WaitBar v-else-if="headWait" class="w-28 shrink-0" :wait="headWait" />
+      <span v-if="progress.steps && progress.step" class="shrink-0 tabular-nums">{{ progress.step }} / {{ progress.steps }}</span>
+    </div>
+    <span v-else class="ml-auto text-right text-muted-foreground">{{ taskDetail }}</span>
   </div>
 </template>
