@@ -7,7 +7,8 @@ its status, and the watch asks for that.
 
 It asks when nobody needs the radio, because a node that is answering does not
 hear the next message: not while a scene or a task runs, not right after another
-message, and not during a race. And only while somebody looks at the page.
+message, not while a colour waits for its SYNC, and not during a race. And only
+while somebody looks at the page.
 The page learns at once that a state is unknown: until the answer there can be
 a whole race.
 """
@@ -50,6 +51,7 @@ class DimmingWatch:
         self._last_race = float("-inf")
         self._tell_page = False
         self._armed: Dict[str, bool] = {}       # MAC -> the armed colour waits for its offset
+        self._armed_at = float("-inf")
         self._offset_s: Dict[str, float] = {}   # MAC -> its offset
         self._page_open: Callable[[], bool] = lambda: False
         self._broadcast: Callable[[str, dict], None] = lambda _topic, _payload: None
@@ -85,6 +87,7 @@ class DimmingWatch:
         mac = str(dev.addr or "").upper()
         if flags & RL_FLAG_ARM_ON_SYNC:
             self._armed.pop(mac, None)
+            self._armed_at = self._clock()
             if not flags & RL_FLAG_KEEP_DIMMING:
                 self._armed[mac] = bool(flags & RL_FLAG_OFFSET_MODE)
         elif not flags & RL_FLAG_KEEP_DIMMING and dev.dimmed is not False:
@@ -99,6 +102,7 @@ class DimmingWatch:
 
     def sync_sent(self, transport) -> None:
         """A SYNC went out that fires what is armed."""
+        self._armed_at = float("-inf")
         for dev in self._devices_on(transport):
             mac = str(dev.addr or "").upper()
             with_offset = self._armed.pop(mac, None)
@@ -158,7 +162,7 @@ class DimmingWatch:
     def _free(self, ident: str, now: float) -> bool:
         return (
             self._page_open()
-            and now - self._last_race >= RACE_QUIET_S
+            and now - max(self._last_race, self._armed_at) >= RACE_QUIET_S
             and now - self._last_sent.get(ident, float("-inf")) >= QUIET_S
             and not self.controller.is_task_running()
             and not self.controller.group_change_gate.is_busy()

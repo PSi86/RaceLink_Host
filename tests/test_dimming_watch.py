@@ -283,6 +283,19 @@ class WhenItAsksTests(unittest.TestCase):
         self.watch.sync_sent(self.transport)
         self.assertEqual([self.at(4.9), self.at(5.1)], [False, True])
 
+    def test_not_while_a_colour_waits_for_its_sync(self):
+        """The SYNC may start a race, and the answers would hold it up."""
+        self.fade()
+        self.watch.colour_sent(self.dev, 0x02)
+        self.assertFalse(self.at(10))
+        self.watch.sync_sent(self.transport)
+        self.assertTrue(self.at(12))
+
+    def test_a_sync_that_never_comes(self):
+        self.fade()
+        self.watch.colour_sent(self.dev, 0x02)
+        self.assertEqual([self.at(59), self.at(61)], [False, True])
+
     def test_the_last_armed_colour_counts(self):
         self.dev.dimmed = True
         self.watch.colour_sent(self.dev, 0x02)

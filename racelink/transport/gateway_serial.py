@@ -80,6 +80,19 @@ SEND_OUTCOME_TIMEOUT_S = 2.0
 # transmission was never reported. The next transmission corrects the state.
 GATEWAY_BUSY_WAIT_S = 2.0
 
+# A node that has an answer to send hears nothing until it is out. After a
+# question to all nodes the next message therefore waits for the answers: a
+# node answers up to 300 ms later, and tries again up to 200 ms later when it
+# hears another one. The time on air of both comes on top; it is taken from the
+# question itself, so that it also fits slower radio settings.
+ANSWER_DELAY_S = 0.3
+ANSWER_RETRY_S = 0.2
+#: With many nodes the answers can take longer. Then the message goes out anyway.
+ANSWERS_MAX_S = 1.5
+
+_QUESTIONS = frozenset({int(LP.OPC_DEVICES), int(LP.OPC_STATUS)})
+_TO_ALL = b"\xFF\xFF\xFF"
+
 
 @dataclasses.dataclass(frozen=True)
 class SendOutcome:
@@ -188,6 +201,10 @@ class GatewaySerialTransport:
         self._tx_lock = threading.Lock()
         self._tx_outcome_cv = threading.Condition(self._tx_lock)
         self._pending_send_outcome: list | None = None
+        # Answers to a question to all nodes: expected until, at the latest
+        # until, and the time a packet is on air. See ``ANSWER_DELAY_S``.
+        self._answers_until = self._answers_limit = float("-inf")
+        self._answer_air_s = 0.0
         # ----- Gateway state mirror (Batch B) ------------------------------
         # 1:1 mirror of the gateway's last-reported state. Updated only by
         # EV_STATE_CHANGED / EV_STATE_REPORT events; nothing else writes
@@ -588,6 +605,12 @@ class GatewaySerialTransport:
 
     # ---- send path --------------------------------------------------------
 
+    def _wait_for_answers(self) -> None:
+        """Return when the nodes have answered the last question to all.
+        ``_tx_outcome_cv`` must be held; waiting releases it for the RX reader."""
+        while (left := min(self._answers_until, self._answers_limit) - time.monotonic()) > 0:
+            self._tx_outcome_cv.wait(left)
+
     def _send_m2n(
         self,
         type_full: int,
@@ -606,7 +629,9 @@ class GatewaySerialTransport:
 
         Pipelining is intentionally not supported: ``_send_lock`` enforces a
         single in-flight send, and the send waits while the gateway reports TX,
-        which covers its own SYNC and the later packets of a stream. For N back-to-back sends the wall-clock cost
+        which covers its own SYNC and the later packets of a stream. After a
+        question to all nodes it also waits for their answers, see
+        ``ANSWER_DELAY_S``. For N back-to-back sends the wall-clock cost
         is ``N × per-send RTT`` (~300-500 ms at SF7, more at higher SFs).
         Scenes typically have 1-10 actions; the trade buys a clean outcome
         contract without operator-noticeable latency.
@@ -623,6 +648,7 @@ class GatewaySerialTransport:
         disconnect_msg: str | None = None
 
         with self._send_lock, self._tx_outcome_cv:
+            self._wait_for_answers()
             if not self._tx_outcome_cv.wait_for(
                 lambda: self._gateway_state_byte != GATEWAY_STATE_TX,
                 timeout=GATEWAY_BUSY_WAIT_S,
@@ -637,6 +663,7 @@ class GatewaySerialTransport:
             # (which acquires _tx_lock briefly when an outcome event lands)
             # never sees a write-but-no-slot window.
             self._pending_send_outcome = outcome_slot
+            written = time.monotonic()
             try:
                 self.ser.write(frame)
                 # Force the OS USB-serial buffer onto the wire immediately —
@@ -708,6 +735,11 @@ class GatewaySerialTransport:
                 # now consumed. Clear it so the next caller (or a stray
                 # late-arriving event) doesn't accidentally fill our slot.
                 self._pending_send_outcome = None
+                if outcome_slot[0] and recv3 == _TO_ALL and type_full & 0x7F in _QUESTIONS:
+                    now = time.monotonic()
+                    self._answer_air_s = 2 * (now - written)
+                    self._answers_until = now + ANSWER_DELAY_S + self._answer_air_s
+                    self._answers_limit = now + ANSWERS_MAX_S + self._answer_air_s
 
         # Fan listener events out outside the critical section. A slow
         # listener can never block a subsequent _send_m2n behind us.
@@ -826,6 +858,12 @@ class GatewaySerialTransport:
 
     def send_sync(self, recv3: bytes = b"\xFF\xFF\xFF", ts24: int = 0, brightness: int = 0,
                   flags: int = 0) -> SendOutcome:
+        # The time in it is the time of sending, or the effects of this network
+        # would run behind those of the others.
+        asked = time.monotonic()
+        with self._tx_outcome_cv:
+            self._wait_for_answers()
+        ts24 = int(ts24) + int((time.monotonic() - asked) * 1000)
         body = build_sync_body(ts24=ts24, brightness=brightness, flags=flags)
         return self._send_m2n(LP.make_type(LP.DIR_M2N, LP.OPC_SYNC), recv3, body)
 
@@ -1237,6 +1275,10 @@ class GatewaySerialTransport:
 
         if len(data) < 10:
             return
+
+        if type_byte & 0x7F in _QUESTIONS:
+            self._answers_until = max(
+                self._answers_until, time.monotonic() + ANSWER_RETRY_S + self._answer_air_s)
 
         rssi_raw = u16le(data[-3:-1])
         rssi = rssi_raw - 0x10000 if (rssi_raw & 0x8000) else rssi_raw
