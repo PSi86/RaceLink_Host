@@ -149,6 +149,9 @@ export interface Device {
   dev_type_name?: string | null
   dev_type_caps?: string[]
   groupId: number
+  /** The node has not confirmed ``groupId`` yet and still goes by its
+   *  previous number. The host sends it again when the node answers. */
+  group_pending?: boolean
   flags: number
   configByte: number
   presetId: number
@@ -260,6 +263,28 @@ export interface DevicesResponse {
 export interface GroupsResponse {
   ok: boolean
   groups: Group[]
+  /** One more than the highest group number, free numbers included. */
+  slots?: number
+  /** Numbers of static groups that are not listed. */
+  reserved?: number[]
+  /** Changes when a number stands for another group than before. */
+  revision?: string
+}
+
+/** Answer of ``/api/groups/delete`` and ``/api/groups/resort``. */
+export interface GroupNumbersResponse {
+  ok: boolean
+  error?: string
+  busy?: boolean
+  detail?: { code?: string }
+  /** Old number → new number, only where it changes. Deleted: 0. */
+  mapping?: Record<string, number>
+  deleted?: number[]
+  scenes_changed?: number
+  devices_changed?: number
+  devices_offline?: number
+  /** ``null``: no device that is switched on has to be told. */
+  task?: TaskSnapshot | null
 }
 
 export interface MasterResponse {

@@ -45,9 +45,15 @@ const resultLine = computed(() => {
     return parts.length ? `Running: ${parts.join(' · ')}` : 'Running…'
   }
   if (t.state === 'done') {
-    const r = (t.result ?? {}) as { updated?: number; skipped_offline?: number; total?: number }
+    const r = (t.result ?? {}) as {
+      changed?: number
+      skipped_offline?: number
+      timed_out?: number
+      total?: number
+    }
     const fragments: string[] = []
-    if (r.updated !== undefined) fragments.push(`${r.updated} re-synced`)
+    if (r.changed !== undefined) fragments.push(`${r.changed} re-synced`)
+    if (r.timed_out) fragments.push(`${r.timed_out} did not answer`)
     if (r.skipped_offline) fragments.push(`${r.skipped_offline} skipped (offline)`)
     if (r.total !== undefined) fragments.push(`${r.total} total`)
     return fragments.length ? `Done — ${fragments.join(', ')}.` : 'Done.'
@@ -115,8 +121,9 @@ async function onSubmit(ev: Event) {
           <span>Skip offline devices</span>
         </label>
         <p class="text-xs text-muted-foreground">
-          A skipped device gets its group back on its own when it is switched on or when a gateway is connected. A device
-          that was only out of reach keeps its old group. Leave unchecked to push to every known device now.
+          A skipped device gets its group on its own when it is switched on or when a gateway is connected. A device whose
+          group was changed while it was out of reach gets it when it answers the next status query. Leave unchecked to
+          push to every known device now.
         </p>
 
         <p v-if="resultLine" class="text-sm text-muted-foreground">{{ resultLine }}</p>

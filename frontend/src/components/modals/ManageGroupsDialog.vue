@@ -1,12 +1,11 @@
 <script setup lang="ts">
-// Unified group-management dialog. Replaces the older single-purpose
-// ResortGroupsDialog by bundling the drag-reorder workflow with a
-// multi-group "move to network" action. Operator can do either, both,
-// or repeat-and-move without closing the dialog.
+// Group management: numbers (reorder, delete, close gaps) and the network a
+// group is in.
 //
-// Drag-reorder still posts to ``POST /api/groups/resort`` exactly
-// like before (with the optional ``carry_scene_references`` flag and
-// the affected-scenes preview).
+// The numbers are a draft (``utils/groupLayout.ts``). Nothing happens until
+// "Apply" sends it to ``POST /api/groups/resort`` in one piece, so each device
+// gets at most one message however much was changed. The server tells the
+// devices in a task (``transfer_groups``) that is followed here like the move.
 //
 // Move action posts to ``POST /api/groups/migrate-network`` with the
 // selected ids + chosen target + offline_mode. The default ``block``
@@ -26,10 +25,13 @@
 // of the draggable item, so the per-row badge updates the moment
 // SSE refreshes ``groups.groups`` after a successful migration —
 // no dialog close/reopen needed.
+//
+// Moving to another network works on the groups as they are, so it is
+// disabled while the draft has changes.
 
-import { computed, nextTick, ref, useTemplateRef, watch } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import draggable from 'vuedraggable'
-import { GripVertical, Loader2, Lock } from 'lucide-vue-next'
+import { GripVertical, Loader2, Lock, Trash2, Undo2, X } from 'lucide-vue-next'
 
 import {
   Dialog,
@@ -41,36 +43,106 @@ import {
 } from '@/components/ui/dialog'
 import { Button } from '@/components/ui/button'
 import { useGroupsStore } from '@/stores/groups'
+import { useDevicesStore } from '@/stores/devices'
 import { useScenesStore } from '@/stores/scenes'
 import { useNetworksStore } from '@/stores/networks'
 import { useGatewayStore } from '@/stores/gateway'
+import { useBeforeUnloadGuard } from '@/composables/useBeforeUnloadGuard'
+import { useConfirm } from '@/composables/useConfirm'
 import { useToast } from '@/composables/useToast'
-import { apiPost } from '@/api/client'
-import type { Group, Scene, SceneAction } from '@/api/types'
+import {
+  changeOf,
+  closeGaps,
+  devicesConcerned,
+  groupsOfAction,
+  markDeleted,
+  numbersOf,
+  readLayout,
+  undelete,
+  type Layout,
+  type LayoutBase,
+  type LayoutRow,
+} from '@/utils/groupLayout'
+import type { Group, Scene } from '@/api/types'
 
 const props = defineProps<{ open: boolean }>()
 const emit = defineEmits<{ (e: 'update:open', value: boolean): void }>()
 
 const groups = useGroupsStore()
+const devices = useDevicesStore()
 const scenes = useScenesStore()
 const networks = useNetworksStore()
 const gateway = useGatewayStore()
 const toast = useToast()
+const confirm = useConfirm()
 
 const lockedGroups = computed<Group[]>(() =>
   groups.groups.filter((g) => g.id === 0 || g.static),
 )
-const sortableGroups = computed<Group[]>(() =>
-  groups.groups.filter((g) => g.id !== 0 && !g.static),
-)
 
-// === Reorder state ===
-const draftOrder = ref<Group[]>([])
+// === Numbers: the draft ===
+const base = ref<LayoutBase>({ groups: [], slots: 1, reserved: [] })
+const baseRevision = ref<string | undefined>(undefined)
+const layout = ref<Layout>({ rows: [], closed: [] })
 const carryReferences = ref(true)
-const reorderSubmitting = ref(false)
+const applying = ref(false)
 const showPreview = ref(false)
 
-// === Move state ===
+const change = computed(() => changeOf(layout.value, base.value))
+const isDirty = computed(() => change.value.dirty)
+const numbers = computed(() => numbersOf(layout.value.rows, base.value.reserved))
+const gapCount = computed(() => layout.value.rows.filter((row) => row.group === null).length)
+const deleting = computed(() => new Set(change.value.delete))
+const concerned = computed(() => devicesConcerned(devices.devices, change.value.mapping))
+const renumbered = computed(() => change.value.mapping.size - change.value.delete.length)
+/** The groups are no longer what the draft was started from. */
+const outdated = computed(() => isDirty.value && !applying.value && groups.revision !== baseRevision.value)
+
+/** Devices that do not know their group yet, from earlier changes. */
+const unconfirmed = computed(() => devices.devices.filter((d) => d.group_pending))
+
+function startDraft() {
+  base.value = {
+    groups: groups.groups.slice(),
+    slots: groups.slots,
+    reserved: groups.reserved.slice(),
+  }
+  baseRevision.value = groups.revision
+  layout.value = readLayout(base.value)
+  const ids = new Set(groups.groups.map((g) => g.id))
+  selectedIds.value = new Set([...selectedIds.value].filter((id) => ids.has(id)))
+}
+
+// Follow changes made elsewhere as long as there is nothing to lose.
+watch(
+  () => groups.groups,
+  () => {
+    if (props.open && !isDirty.value && !applying.value) startDraft()
+  },
+)
+
+function onDragged(rows: LayoutRow[]) {
+  layout.value = { ...layout.value, rows }
+}
+
+function onDelete(ids: Set<number>) {
+  layout.value = markDeleted(layout.value, ids)
+  selectedIds.value = new Set([...selectedIds.value].filter((id) => !ids.has(id)))
+}
+
+function onKeep(id: number) {
+  layout.value = undelete(layout.value, id)
+}
+
+function onCloseGaps(key?: string) {
+  layout.value = closeGaps(layout.value, key)
+}
+
+function deviceCount(gid: number): number {
+  return devices.devices.filter((d) => Number(d.groupId) === gid).length
+}
+
+// === Move state ===// === Move state ===
 const selectedIds = ref<Set<number>>(new Set())
 const targetNetworkId = ref<string>('')
 const offlineMode = ref<'block' | 'skip' | 'force'>('block')
@@ -125,9 +197,40 @@ const migrationLabel = computed<string>(() => {
   return 'Migrating…'
 })
 
+// === Telling the devices (live SSE-driven) ===
+const transferTask = computed(() => (gateway.task?.name === 'transfer_groups' ? gateway.task : null))
+const transferring = computed(() => transferTask.value?.state === 'running')
+/** Set while a transfer runs that was started here. */
+const startedTransfer = ref(false)
+
+watch(
+  () => transferTask.value?.state,
+  (state) => {
+    if (!startedTransfer.value || (state !== 'done' && state !== 'error')) return
+    startedTransfer.value = false
+    if (state === 'error') {
+      toast.error(`Sending the group numbers failed: ${transferTask.value?.last_error || 'unknown error'}`)
+      return
+    }
+    const r = (transferTask.value?.result ?? {}) as {
+      changed?: number
+      skipped_offline?: number
+      timed_out?: number
+    }
+    const missed = (r.skipped_offline ?? 0) + (r.timed_out ?? 0)
+    const told = `${count(r.changed ?? 0, 'device')} confirmed the new number.`
+    if (missed === 0) toast.show(told)
+    else toast.error(`${told} ${missed} not reached, they get it as soon as they answer.`)
+  },
+)
+
+function count(n: number, what: string): string {
+  return `${n} ${what}${n === 1 ? '' : 's'}`
+}
+
 // Live lookup so the draggable rows' badges always read the
 // canonical network binding from the store, not the stale snapshot
-// in ``draftOrder``. After SSE refreshes ``groups.groups`` on
+// in the draft. After SSE refreshes ``groups.groups`` on
 // migration done, the badge updates automatically.
 //
 // A group with no ``network_id`` is network-agnostic (empty / not yet
@@ -150,7 +253,7 @@ watch(
   () => props.open,
   async (next) => {
     if (!next) return
-    reorderSubmitting.value = false
+    applying.value = false
     moveSubmitting.value = false
     showPreview.value = false
     carryReferences.value = true
@@ -160,7 +263,7 @@ watch(
     await groups.load()
     if (scenes.items.length === 0) await scenes.load()
     if (networks.networks.length === 0) await networks.load()
-    draftOrder.value = sortableGroups.value.slice()
+    startDraft()
     // Default target = first available network. Operator can always
     // change; this just spares the empty-state.
     const first = networks.networks[0]
@@ -172,8 +275,7 @@ watch(
 // Task-completion watcher. The migration runs server-side; SSE
 // pushes ``state`` transitions onto ``gateway.task``. When OUR
 // task lands in a terminal state, finish the dialog-side cycle:
-// reset the selection, re-seed ``draftOrder`` from the (now
-// SSE-refreshed) store, and surface a toast that mirrors the
+// reset the selection and surface a toast that mirrors the
 // originating operator click. The ``pendingMove`` guard ensures
 // we don't fire a toast for a task started by another tab.
 watch(
@@ -181,11 +283,6 @@ watch(
   async (state, prevState) => {
     if (prevState !== 'running') return
     if (state !== 'done' && state !== 'error') return
-    // Re-seed the draggable order so badges + drag refer to the
-    // freshly-loaded group objects. (SSE already triggered
-    // ``groups.load()`` via the ``refresh groups`` handler, but
-    // ``draftOrder`` is a slice taken at open time.)
-    draftOrder.value = sortableGroups.value.slice()
     selectedIds.value = new Set()
     offlineBlock.value = null
     offlineMode.value = 'block'
@@ -204,66 +301,32 @@ watch(
   },
 )
 
-// === Reorder logic (mirrors the former ResortGroupsDialog) ===
-
-// Mapping computed from the current draft. ``new_idx`` follows
-// the rendered order: locked groups first (in their existing slots),
-// then the draftOrder (in display order).
-const proposedMapping = computed<Map<number, number>>(() => {
-  const m = new Map<number, number>()
-  let nextIdx = 0
-  for (const g of lockedGroups.value) {
-    if (g.id !== nextIdx) m.set(g.id, nextIdx)
-    nextIdx += 1
-  }
-  for (const g of draftOrder.value) {
-    if (g.id !== nextIdx) m.set(g.id, nextIdx)
-    nextIdx += 1
-  }
-  return m
-})
-
-const isDirty = computed(() => proposedMapping.value.size > 0)
-
-// Walk every scene action and count references whose mapped id is
-// different. Mirrors the four reference sites in the backend's
-// ``_remap_action``.
-function countAffectedInActions(actions: SceneAction[] | undefined, map: Map<number, number>): number {
-  if (!Array.isArray(actions)) return 0
-  let count = 0
-  for (const action of actions) {
-    let touched = false
-    const target = action.target
-    if (target && target.kind === 'groups' && Array.isArray(target.value)) {
-      if (target.value.some((g) => map.has(Number(g)))) touched = true
-    }
-    if (action.kind === 'offset_group') {
-      if (Array.isArray(action.actions) && countAffectedInActions(action.actions, map) > 0) {
-        touched = true
-      }
-      const values = action.offset?.values
-      if (Array.isArray(values) && values.some((v) => map.has(Number(v.id)))) {
-        touched = true
-      }
-    }
-    if (touched) count += 1
-  }
-  return count
-}
+// === Numbers: preview and apply ===
 
 interface AffectedScene {
   key: string
   label: string
   actionCount: number
+  /** One of its targets is to be deleted. */
+  losesGroup: boolean
 }
 
 const affectedScenes = computed<AffectedScene[]>(() => {
-  const map = proposedMapping.value
-  if (map.size === 0) return []
+  const { mapping } = change.value
+  if (mapping.size === 0) return []
   const out: AffectedScene[] = []
   for (const scene of scenes.items as Scene[]) {
-    const c = countAffectedInActions(scene.actions, map)
-    if (c > 0) out.push({ key: scene.key, label: scene.label || scene.key, actionCount: c })
+    const touched = (scene.actions ?? []).filter((action) =>
+      [...groupsOfAction(action)].some((id) => mapping.has(id)),
+    )
+    if (touched.length > 0) {
+      out.push({
+        key: scene.key,
+        label: scene.label || scene.key,
+        actionCount: touched.length,
+        losesGroup: touched.some((a) => [...groupsOfAction(a)].some((id) => deleting.value.has(id))),
+      })
+    }
   }
   return out
 })
@@ -272,48 +335,61 @@ const affectedActionTotal = computed(() =>
   affectedScenes.value.reduce((acc, s) => acc + s.actionCount, 0),
 )
 
-const previewSummary = computed(() => {
+const sceneSummary = computed(() => {
   const n = affectedScenes.value.length
-  const m = affectedActionTotal.value
-  if (n === 0) return 'No scenes reference the moved groups.'
-  const sceneLabel = n === 1 ? 'scene' : 'scenes'
-  const actionLabel = m === 1 ? 'action' : 'actions'
-  return carryReferences.value
-    ? `${n} ${sceneLabel} will be updated (${m} ${actionLabel}).`
-    : `${n} ${sceneLabel} reference moved groups — they will NOT be updated.`
+  if (n === 0) return 'No scene names one of these groups.'
+  const what = `${count(n, 'scene')} (${count(affectedActionTotal.value, 'action')})`
+  return carryReferences.value ? `${what} will be updated.` : `${what} keep the old numbers.`
 })
 
-async function onApplyReorder() {
-  if (!isDirty.value) return
-  const order: number[] = []
-  for (const g of lockedGroups.value) order.push(g.id)
-  for (const g of draftOrder.value) order.push(g.id)
-  reorderSubmitting.value = true
+const groupSummary = computed(() => {
+  const parts: string[] = []
+  if (renumbered.value > 0) {
+    parts.push(`${count(renumbered.value, 'group')} ${renumbered.value === 1 ? 'gets' : 'get'} a new number`)
+  }
+  const n = change.value.delete.length
+  if (n > 0) parts.push(`${count(n, 'group')} ${n === 1 ? 'is' : 'are'} deleted`)
+  return parts.length > 0 ? `${parts.join(', ')}.` : 'Free numbers at the end are closed.'
+})
+
+const deviceSummary = computed(() => {
+  const { total, offline } = concerned.value
+  if (total === 0) return 'No device needs a message.'
+  const line = `${count(total, 'device')} ${total === 1 ? 'needs' : 'need'} a new number`
+  if (offline === 0) return `${line}, one message each.`
+  return `${line}. ${offline} of them ${
+    offline === 1 ? 'is offline and gets it when it answers' : 'are offline and get it when they answer'
+  } again.`
+})
+
+const applyDisabled = computed(() => !isDirty.value || applying.value || outdated.value || gateway.busy)
+
+async function onApply() {
+  if (applyDisabled.value) return
+  applying.value = true
+  startedTransfer.value = true
   try {
-    const r = await apiPost('/api/groups/resort', {
-      order,
-      carry_scene_references: carryReferences.value,
-    })
+    const r = await groups.applyLayout(change.value, baseRevision.value, carryReferences.value)
     if (!r?.ok) {
-      toast.error(`Resort failed: ${r?.error || 'unknown'}`)
+      startedTransfer.value = false
+      toast.error(`Nothing was changed: ${r?.error || (r?.busy ? 'another task is running.' : 'unknown error')}`)
       return
     }
-    const n = Number((r as { scenes_changed?: number }).scenes_changed ?? 0)
-    toast.show(
-      n > 0
-        ? `Reordered groups; updated ${n} scene${n === 1 ? '' : 's'}.`
-        : 'Reordered groups.',
-    )
-    // Refresh the draft from the now-canonical order so the operator
-    // can keep working without re-opening.
-    await groups.load()
-    draftOrder.value = sortableGroups.value.slice()
+    if (!r.task) startedTransfer.value = false
+    startDraft()
+    const parts = ['Groups updated.']
+    if (r.scenes_changed) parts.push(`${count(r.scenes_changed, 'scene')} updated.`)
+    if (r.task) parts.push('Telling the devices…')
+    else if (r.devices_offline) {
+      parts.push(`${count(r.devices_offline, 'device')} offline, they get their number when they answer.`)
+    }
+    toast.show(parts.join(' '))
   } finally {
-    reorderSubmitting.value = false
+    applying.value = false
   }
 }
 
-// === Move logic ===
+// === Move logic ===// === Move logic ===
 
 function canSelectGroup(g: Group): boolean {
   return !g.static && g.id !== 0
@@ -331,15 +407,14 @@ function toggleSelected(g: Group, checked: boolean) {
   selectedIds.value = next
 }
 
-const selectableCount = computed(() => sortableGroups.value.length)
-const allSelectableSelected = computed(() => {
-  if (selectableCount.value === 0) return false
-  return sortableGroups.value.every((g) => selectedIds.value.has(g.id))
-})
+const selectable = computed<Group[]>(() => layout.value.rows.flatMap((row) => (row.group ? [row.group] : [])))
+const allSelectableSelected = computed(
+  () => selectable.value.length > 0 && selectable.value.every((g) => selectedIds.value.has(g.id)),
+)
 
 function toggleSelectAll(checked: boolean) {
   if (checked) {
-    selectedIds.value = new Set(sortableGroups.value.map((g) => g.id))
+    selectedIds.value = new Set(selectable.value.map((g) => g.id))
   } else {
     selectedIds.value = new Set()
   }
@@ -352,6 +427,8 @@ function toggleSelectAll(checked: boolean) {
 const moveDisabled = computed(() =>
   moveSubmitting.value ||
   migrationRunning.value ||
+  transferring.value ||
+  isDirty.value ||
   selectedIds.value.size === 0 ||
   !targetNetworkId.value,
 )
@@ -405,29 +482,36 @@ async function onForceOffline() {
   await runMove('force')
 }
 
-function close() {
+// === Closing ===
+useBeforeUnloadGuard(() => props.open && isDirty.value)
+
+async function close() {
+  if (isDirty.value && !applying.value) {
+    const discard = await confirm.confirm(
+      'The new group numbers have not been applied. Discard them and close?',
+      { title: 'Discard changes?', okLabel: 'Discard', cancelLabel: 'Keep editing', variant: 'destructive' },
+    )
+    if (!discard) return
+  }
   emit('update:open', false)
 }
 
-const itemKey = (g: Group) => `g-${g.id}`
-
-const _wrapperRef = useTemplateRef<HTMLElement>('wrapper')
-void _wrapperRef
+const itemKey = (row: LayoutRow) => row.key
 </script>
 
 <template>
-  <Dialog :open="open" @update:open="(v) => emit('update:open', v)">
+  <Dialog :open="open" @update:open="(v) => (v ? emit('update:open', v) : close())">
     <DialogContent class="w-[min(720px,96vw)]">
       <DialogHeader>
         <DialogTitle>Manage groups</DialogTitle>
         <DialogDescription>
-          Drag groups to reorder them, or select one or more to move to
-          a different network. Both actions are independent — apply
-          either, or both, without closing the dialog.
+          Drag groups to give them another number, delete groups or close free
+          numbers. Nothing changes until you apply it, then each device gets at
+          most one message.
         </DialogDescription>
       </DialogHeader>
 
-      <div ref="wrapper" class="grid gap-4">
+      <div class="grid gap-4">
         <!-- Locked rows (Group 0 + any static group) -->
         <section
           v-if="lockedGroups.length > 0"
@@ -460,7 +544,7 @@ void _wrapperRef
           <!-- Header with select-all checkbox. Hidden when there's
                nothing to select. -->
           <div
-            v-if="selectableCount > 0"
+            v-if="layout.rows.length > 0"
             class="mb-1 flex items-center gap-2 px-2 text-xs text-muted-foreground"
           >
             <input
@@ -470,59 +554,152 @@ void _wrapperRef
               :aria-label="allSelectableSelected ? 'Deselect all' : 'Select all'"
               @change="(ev) => toggleSelectAll((ev.target as HTMLInputElement).checked)"
             />
-            <span class="flex-auto">Select to move • Drag handle to reorder</span>
-            <span v-if="selectedIds.size > 0" class="tabular-nums">
-              {{ selectedIds.size }} selected
+            <span class="flex-auto">
+              <template v-if="selectedIds.size > 0">{{ selectedIds.size }} selected</template>
+              <template v-else>Number and group</template>
             </span>
+            <Button
+              v-if="selectedIds.size > 0"
+              type="button"
+              variant="secondary"
+              :disabled="applying"
+              @click="onDelete(selectedIds)"
+            >
+              Delete selected
+            </Button>
+            <Button
+              v-if="gapCount > 0"
+              type="button"
+              variant="secondary"
+              :disabled="applying"
+              title="Groups behind a free number move up"
+              @click="onCloseGaps()"
+            >
+              Close gaps ({{ gapCount }})
+            </Button>
           </div>
           <draggable
-            v-if="draftOrder.length > 0"
-            v-model="draftOrder"
+            v-if="layout.rows.length > 0"
+            :model-value="layout.rows"
             :item-key="itemKey"
+            :disabled="applying"
             handle=".rl-grip"
             animation="150"
             class="m-0 flex list-none flex-col gap-1 p-0"
             tag="ul"
+            @update:model-value="onDragged"
           >
-            <template #item="{ element }: { element: Group }">
+            <template #item="{ element, index }: { element: LayoutRow; index: number }">
               <li
+                v-if="element.group"
                 class="flex items-center gap-2 rounded-md bg-card/60 px-2 py-1.5 text-sm"
-                :class="isSelected(element) ? 'ring-1 ring-accent/60' : ''"
+                :class="isSelected(element.group) ? 'ring-1 ring-accent/60' : ''"
               >
                 <input
                   type="checkbox"
                   class="h-4 w-4 accent-primary"
-                  :checked="isSelected(element)"
-                  :aria-label="`Select group ${element.name || element.id}`"
-                  @change="(ev) => toggleSelected(element, (ev.target as HTMLInputElement).checked)"
+                  :checked="isSelected(element.group)"
+                  :aria-label="`Select group ${element.group.name || element.group.id}`"
+                  @change="(ev) => toggleSelected(element.group!, (ev.target as HTMLInputElement).checked)"
                 />
                 <button
                   type="button"
                   class="rl-grip cursor-grab rounded p-0.5 text-muted-foreground hover:text-foreground active:cursor-grabbing"
-                  title="Drag to reorder"
-                  aria-label="Drag to reorder"
+                  title="Drag to give it another number"
+                  aria-label="Drag to give it another number"
                 >
                   <GripVertical class="h-4 w-4" />
                 </button>
-                <span class="tabular-nums text-muted-foreground">
-                  {{ element.id }}
-                </span>
+                <span class="w-7 text-right tabular-nums text-muted-foreground">{{ numbers[index] }}</span>
                 <span class="min-w-0 flex-auto truncate">
-                  {{ element.name || `Group ${element.id}` }}
+                  {{ element.group.name || `Group ${element.group.id}` }}
+                  <span v-if="numbers[index] !== element.group.id" class="text-xs text-accent">
+                    was {{ element.group.id }}
+                  </span>
+                </span>
+                <span class="flex-none text-xs tabular-nums text-muted-foreground">
+                  {{ count(deviceCount(element.group.id), 'device') }}
                 </span>
                 <span
                   class="flex-none rounded px-1.5 py-0.5 text-[10px] font-medium"
-                  :class="networks.colorOf(currentNetworkOf(element.id))"
-                  :title="`Current network: ${networks.nameOf(currentNetworkOf(element.id))}`"
+                  :class="networks.colorOf(currentNetworkOf(element.group.id))"
+                  :title="`Current network: ${networks.nameOf(currentNetworkOf(element.group.id))}`"
                 >
-                  {{ networks.nameOf(currentNetworkOf(element.id)) }}
+                  {{ networks.nameOf(currentNetworkOf(element.group.id)) }}
                 </span>
+                <button
+                  type="button"
+                  class="flex-none rounded p-0.5 text-muted-foreground hover:text-err"
+                  :title="`Delete group ${element.group.name}`"
+                  :aria-label="`Delete group ${element.group.name}`"
+                  :disabled="applying"
+                  @click="onDelete(new Set([element.group.id]))"
+                >
+                  <Trash2 class="h-3.5 w-3.5" />
+                </button>
+              </li>
+              <li
+                v-else
+                class="flex items-center gap-2 rounded-md border border-dashed border-border px-2 py-1 text-xs text-muted-foreground"
+              >
+                <span class="w-4" />
+                <button
+                  type="button"
+                  class="rl-grip cursor-grab rounded p-0.5 hover:text-foreground active:cursor-grabbing"
+                  title="Drag the free number to another place"
+                  aria-label="Drag the free number to another place"
+                >
+                  <GripVertical class="h-4 w-4" />
+                </button>
+                <span class="w-7 text-right text-sm tabular-nums">{{ numbers[index] }}</span>
+                <span class="min-w-0 flex-auto truncate">
+                  <template v-if="element.deleting">
+                    <s>{{ element.deleting.name }}</s> will be deleted, the number stays free
+                  </template>
+                  <template v-else>free</template>
+                </span>
+                <button
+                  v-if="element.deleting"
+                  type="button"
+                  class="flex-none rounded p-0.5 hover:text-foreground"
+                  :title="`Keep group ${element.deleting.name}`"
+                  :aria-label="`Keep group ${element.deleting.name}`"
+                  :disabled="applying"
+                  @click="onKeep(element.deleting.id)"
+                >
+                  <Undo2 class="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
+                  class="flex-none rounded p-0.5 hover:text-foreground"
+                  title="Close this number, the groups behind it move up"
+                  aria-label="Close this number, the groups behind it move up"
+                  :disabled="applying"
+                  @click="onCloseGaps(element.key)"
+                >
+                  <X class="h-3.5 w-3.5" />
+                </button>
               </li>
             </template>
           </draggable>
           <p v-else class="px-2 py-3 text-center text-xs text-muted-foreground">
-            No reorderable groups. Add a group from the sidebar first.
+            No groups yet. Add one from the sidebar first.
           </p>
+          <ul v-if="layout.closed.length > 0" class="m-0 mt-2 list-none p-0 text-xs text-muted-foreground">
+            <li v-for="g in layout.closed" :key="g.id" class="flex items-center gap-2 px-2 py-0.5">
+              <span class="min-w-0 flex-auto truncate"><s>{{ g.name }}</s> (was {{ g.id }}) will be deleted</span>
+              <button
+                type="button"
+                class="flex-none rounded p-0.5 hover:text-foreground"
+                :title="`Keep group ${g.name}, at the end of the list`"
+                :aria-label="`Keep group ${g.name}, at the end of the list`"
+                :disabled="applying"
+                @click="onKeep(g.id)"
+              >
+                <Undo2 class="h-3.5 w-3.5" />
+              </button>
+            </li>
+          </ul>
         </section>
 
         <!-- Carry-references toggle (reorder workflow) -->
@@ -534,26 +711,27 @@ void _wrapperRef
               class="mt-0.5 h-4 w-4 accent-primary"
             />
             <span>
-              <span class="font-medium">Update scene references to match the new order</span>
+              <span class="font-medium">Update the scenes</span>
               <span class="block text-xs text-muted-foreground">
-                Recommended. Scene actions that target a moved group are
-                rewritten to its new id, so they keep targeting the same
-                physical group. Uncheck only if you intentionally want
-                scenes to follow the slot number, not the group itself.
+                Recommended. Scenes keep targeting the same groups, and
+                "Unconfigured" in place of a deleted one. Uncheck only if the
+                scenes shall keep the numbers and target whichever group has
+                them then.
               </span>
             </span>
           </label>
         </section>
 
-        <!-- Reorder preview -->
+        <!-- What applying the draft means -->
         <section
           v-if="isDirty"
           class="rounded-md border border-border bg-card/40 p-3 text-sm"
+          aria-live="polite"
         >
-          <div class="flex items-center justify-between gap-2">
-            <span :class="affectedScenes.length === 0 ? 'text-muted-foreground' : ''">
-              {{ previewSummary }}
-            </span>
+          <p class="m-0">{{ groupSummary }}</p>
+          <p class="m-0 mt-1">{{ deviceSummary }}</p>
+          <div class="mt-1 flex items-center justify-between gap-2">
+            <span>{{ sceneSummary }}</span>
             <button
               v-if="affectedScenes.length > 0"
               type="button"
@@ -574,22 +752,33 @@ void _wrapperRef
             >
               <span class="truncate">{{ s.label }}</span>
               <span class="tabular-nums">
-                {{ s.actionCount }} action{{ s.actionCount === 1 ? '' : 's' }}
+                <span v-if="s.losesGroup" class="text-warn">targets a deleted group • </span>
+                {{ count(s.actionCount, 'action') }}
               </span>
             </li>
           </ul>
+          <p v-if="outdated" class="mt-2 text-warn">
+            The groups have been changed elsewhere in the meantime. Reset to
+            continue with the present ones.
+          </p>
         </section>
 
-        <!-- Apply reorder (own button so reorder + move stay
-             independent). -->
-        <div class="flex justify-end">
-          <Button
-            type="button"
-            variant="brand"
-            :disabled="reorderSubmitting || !isDirty"
-            @click="onApplyReorder"
-          >
-            {{ reorderSubmitting ? 'Applying…' : 'Apply reorder' }}
+        <p v-if="unconfirmed.length > 0" class="m-0 text-xs text-warn">
+          Group not confirmed yet, may still react to the previous one:
+          {{ unconfirmed.map((d) => d.name || d.addr).join(', ') }}. It is sent again as soon as the device
+          answers.
+        </p>
+
+        <div class="flex items-center justify-end gap-2">
+          <span v-if="transferring" class="flex min-w-0 flex-auto items-center gap-2 text-xs" role="status">
+            <Loader2 class="h-4 w-4 shrink-0 animate-spin text-accent" />
+            Telling the devices: {{ transferTask?.meta?.index ?? 0 }} / {{ transferTask?.meta?.total ?? 0 }}
+          </span>
+          <Button type="button" variant="secondary" :disabled="applying || !isDirty" @click="startDraft">
+            Reset
+          </Button>
+          <Button type="button" variant="brand" :disabled="applyDisabled" @click="onApply">
+            {{ applying ? 'Applying…' : 'Apply' }}
           </Button>
         </div>
 
@@ -604,6 +793,7 @@ void _wrapperRef
             on the device is cleared automatically — the node re-pairs with
             the target gateway on first contact after boot.
           </p>
+          <p v-if="isDirty" class="mb-2 text-xs text-warn">Apply or reset the new numbers first.</p>
           <div class="grid gap-2 sm:grid-cols-[1fr_auto_auto]">
             <label class="flex items-center gap-2">
               <span class="shrink-0 text-xs text-muted-foreground">Target:</span>
@@ -717,7 +907,7 @@ void _wrapperRef
         <Button
           type="button"
           variant="secondary"
-          :disabled="reorderSubmitting || moveSubmitting"
+          :disabled="applying || moveSubmitting"
           @click="close"
         >
           Close

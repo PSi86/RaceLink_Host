@@ -127,12 +127,13 @@ async function handleDelete(g: Group, ev: MouseEvent) {
   const devCount = aggregateByGroup.value[g.id]?.total ?? g.device_count ?? 0
   const consequences: string[] = []
   if (devCount > 0) {
-    consequences.push(`${devCount} device${devCount === 1 ? '' : 's'} will move to "Unconfigured" (group 0)`)
+    consequences.push(`${devCount} device${devCount === 1 ? '' : 's'} will move to "Unconfigured" (group 0).`)
   }
+  consequences.push('Scene actions that target this group will target "Unconfigured".')
   consequences.push(
-    'scene actions targeting this group will collapse to Unconfigured, and scene actions targeting higher-numbered groups will renumber',
+    `All other groups keep their number, ${g.id} stays free. To delete several groups or to close the gap, use "Manage groups".`,
   )
-  const message = `Delete group "${g.name}"?\n\n${consequences.join('. ')}.`
+  const message = `Delete group "${g.name}"?\n\n${consequences.join(' ')}`
   const okConfirmed = await confirm.confirm(message, {
     title: 'Delete group',
     okLabel: 'Delete',
@@ -141,9 +142,9 @@ async function handleDelete(g: Group, ev: MouseEvent) {
   })
   if (!okConfirmed) return
 
-  const ok = await groups.deleteGroup(g.id)
-  if (!ok) {
-    toast.error('Delete failed.')
+  const res = await groups.deleteGroup(g.id)
+  if (!res?.ok) {
+    toast.error(`Delete failed: ${res?.error || (res?.busy ? 'another task is running.' : 'unknown')}`)
     return
   }
   toast.show(`Deleted "${g.name}".`)
@@ -284,7 +285,7 @@ function onEditGroupInputMount(el: unknown) {
       <div class="flex items-center gap-1">
         <button
           type="button"
-          title="Manage groups (reorder + move to network)"
+          title="Manage groups (numbers, delete several, move to network)"
           aria-label="Manage groups"
           @click="onManageGroups"
         >

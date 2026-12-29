@@ -392,7 +392,16 @@ function onRowSelect(addr: string, ev: Event) {
           </div>
         </td>
         <td class="mono">{{ row.original.addr }}</td>
-        <td>{{ row.original.groupId }}</td>
+        <td>
+          {{ row.original.groupId }}
+          <span
+            v-if="row.original.group_pending"
+            class="tag off whitespace-nowrap"
+            title="The device has not confirmed this group yet and may still react to its previous one. The group is sent again as soon as the device answers."
+          >
+            not confirmed
+          </span>
+        </td>
         <td>
           <span class="tag" :class="row.original.flags & RL_FLAG_POWER_ON ? 'ok' : 'off'">
             {{ row.original.flags & RL_FLAG_POWER_ON ? 'ON' : 'OFF' }}

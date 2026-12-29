@@ -117,7 +117,7 @@ frontend/
 │   ├── stores/              — Pinia stores (one per resource)
 │   │   ├── gateway.ts       — master/task/gateway snapshots from SSE
 │   │   ├── devices.ts       — /api/devices + filter + selection set
-│   │   ├── groups.ts        — /api/groups + selGroupId persisted
+│   │   ├── groups.ts        — /api/groups + selGroupId persisted, group numbers
 │   │   ├── specials.ts      — Specials schema + dialog state
 │   │   ├── rl_presets.ts    — RL presets + 14-field editor draft
 │   │   ├── wled_presets.ts  — WLED presets file registry
@@ -132,6 +132,10 @@ frontend/
 │   │   ├── useWledOtaSettings.ts   — persisted WLED AP/OTA WiFi config
 │   │   ├── useRlPresetVisibility.ts— A12 mode/palette slot rules
 │   │   └── useBeforeUnloadGuard.ts — sole intentional browser-popup exception
+│   │
+│   ├── utils/
+│   │   ├── groupLayout.ts   — draft of the group numbers ("Manage groups")
+│   │   └── renamePattern.ts — bulk rename
 │   │
 │   ├── components/
 │   │   ├── ui/                — shadcn-vue primitives (Button, Dialog/*)

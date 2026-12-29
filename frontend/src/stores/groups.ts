@@ -3,10 +3,13 @@ import { useStorage } from '@vueuse/core'
 import { computed, ref } from 'vue'
 
 import { apiGet, apiPost } from '@/api/client'
-import type { Group, GroupsResponse } from '@/api/types'
+import type { Group, GroupNumbersResponse, GroupsResponse } from '@/api/types'
 
 export const useGroupsStore = defineStore('groups', () => {
   const groups = ref<Group[]>([])
+  const slots = ref(1)
+  const reserved = ref<number[]>([])
+  const revision = ref<string | undefined>(undefined)
 
   // Mirrors ``state.selGroupId`` in legacy ``racelink.js``: persisted in
   // localStorage so the operator's filter survives a reload, validated
@@ -39,6 +42,9 @@ export const useGroupsStore = defineStore('groups', () => {
   async function load(): Promise<void> {
     const res = (await apiGet('/api/groups')) as Partial<GroupsResponse>
     groups.value = Array.isArray(res?.groups) ? (res.groups as Group[]) : []
+    slots.value = res?.slots ?? Math.max(0, ...groups.value.map((g) => g.id)) + 1
+    reserved.value = res?.reserved ?? []
+    revision.value = res?.revision
     reconcileSelection()
   }
 
@@ -56,14 +62,36 @@ export const useGroupsStore = defineStore('groups', () => {
     return null
   }
 
-  async function deleteGroup(id: number): Promise<boolean> {
-    const res = await apiPost('/api/groups/delete', { id })
-    if (res?.ok) {
-      if (selGroupId.value === id) selGroupId.value = null
-      await load()
-      return true
+  /** Both ways to change group numbers. The selection follows its group. */
+  async function changeNumbers(path: string, body: object): Promise<GroupNumbersResponse> {
+    const selected = selGroupId.value
+    const res = (await apiPost(path, body)) as unknown as GroupNumbersResponse
+    if (res?.ok && selected !== null) {
+      selGroupId.value = res.mapping?.[String(selected)] ?? selected
     }
-    return false
+    // After a refusal too: most likely the list was out of date.
+    await load()
+    return res
+  }
+
+  /** Delete a group. Its number stays free, all others keep theirs. */
+  async function deleteGroup(id: number): Promise<GroupNumbersResponse> {
+    return changeNumbers('/api/groups/delete', { id, revision: revision.value })
+  }
+
+  /** Apply a draft of ``utils/groupLayout.ts``. ``from`` is the revision the
+   *  draft was started with. */
+  async function applyLayout(
+    change: { order: Array<number | null>; delete: number[] },
+    from: string | undefined,
+    carrySceneReferences: boolean,
+  ): Promise<GroupNumbersResponse> {
+    return changeNumbers('/api/groups/resort', {
+      order: change.order,
+      delete: change.delete,
+      revision: from,
+      carry_scene_references: carrySceneReferences,
+    })
   }
 
   async function renameGroup(id: number, name: string): Promise<{ ok: boolean; error?: string }> {
@@ -109,12 +137,16 @@ export const useGroupsStore = defineStore('groups', () => {
 
   return {
     groups,
+    slots,
+    reserved,
+    revision,
     selGroupId,
     selectableGroups,
     load,
     selectGroup,
     createGroup,
     deleteGroup,
+    applyLayout,
     renameGroup,
     setGroupsNetwork,
   }
