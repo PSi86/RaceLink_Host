@@ -33,6 +33,7 @@ from ..transport import LP, mac_last3_from_hex
 from ..transport.broadcast_fanout import broadcast_fanout, resolve_broadcast_transports
 from . import rf_timing
 from .pending_requests import PendingMatcher
+from .wait_report import report_wait
 
 logger = logging.getLogger(__name__)
 
@@ -81,12 +82,8 @@ class DiscoveryService:
         the first answer. Without it the whole window of 5 s, which also hears
         nodes that are just restarting and announce themselves.
 
-        ``on_wait``: called as ``(transport, state)`` for every change of what
-        the search is waiting for, from the thread of that transport.
-        ``state`` has ``round`` and ``rounds``, ``answered`` (different nodes so
-        far), ``done``, and ``window_s`` and ``deadline`` (monotonic time): the
-        round ends then unless a further answer arrives. Both are ``None``
-        while the question is being sent and when the search is done.
+        ``on_wait``: told what the search is waiting for, see
+        :mod:`racelink.services.wait_report`.
         """
         def on_transport(t):
             return self._discover_on_transport(
@@ -194,16 +191,11 @@ class DiscoveryService:
         number = 1
 
         def report(heard=(), window_s=None, deadline=None, done=False):
-            if on_wait is None:
-                return
-            try:
-                on_wait(transport, {
-                    "round": number, "rounds": rounds, "answered": len(answers.keys() | set(heard)),
-                    "window_s": window_s, "deadline": deadline, "done": done,
-                })
-            except Exception:
-                # swallow-ok: only for display, it must not end the search
-                logger.debug("discover_devices: on_wait raised", exc_info=True)
+            report_wait(
+                on_wait, transport, "search", round=number, rounds=rounds,
+                answered=len(answers.keys() | set(heard)),
+                window_s=window_s, deadline=deadline, done=done,
+            )
 
         first_s = first_answer_wait(transport) if first_answer_wait is not None else None
         for number in range(1, rounds + 1):

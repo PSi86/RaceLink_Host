@@ -27,8 +27,10 @@ from __future__ import annotations
 
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
 from racelink.domain.models import RL_Device, RL_Network
+from racelink.services import rf_migration_service
 from racelink.services.rf_migration_service import RfMigrationService
 
 
@@ -102,13 +104,13 @@ class _FakeGatewayService:
         self.node_calls: list[dict] = []
         self.gateway_calls: list[dict] = []
 
-    def set_node_rf_config(self, mac, rf_config, *, transport=None, timeout_s=None):
+    def set_node_rf_config(self, mac, rf_config, *, transport=None, timeout_s=None, on_wait=None):
         call = {"mac": mac, "rf_config": dict(rf_config),
                 "transport_ident": getattr(transport, "ident_mac", None)}
         self.node_calls.append(call)
         return dict(self._node_results.get(mac, {"ok": True, "ack_status": 0}))
 
-    def query_node_rf_config(self, mac, *, timeout_s=None, attempts=None):
+    def query_node_rf_config(self, mac, *, timeout_s=None, attempts=None, on_wait=None):
         self.queried.append(mac)
         if mac in self._reachable:
             return {"ok": True, "rf_config": {}}
@@ -129,7 +131,7 @@ class _FakeDiscovery:
         self.asked_gateways: list = []
         self.lost_packets = 0
 
-    def discover_devices(self, *, group_filter=255, transport=None):
+    def discover_devices(self, *, group_filter=255, transport=None, on_wait=None):
         self.asked_gateways.append(getattr(transport, "ident_mac", None))
         lost = len(self.asked_gateways) <= self.lost_packets
         return {"found": len(self._responders),
@@ -604,42 +606,9 @@ class ProgressCallbackTests(unittest.TestCase):
 
 # ---- helpers ---------------------------------------------------------
 
-class _no_sleep:
-    """Context manager that monkey-patches ``time.sleep`` on the
-    migration service module to a no-op. The engine sleeps ~4 s
-    post-Phase-2 to wait for the gateway reboot; tests don't care
-    and would otherwise add seconds per test.
-
-    Patches only the migration service module's ``time.sleep``
-    reference — NEVER touch the global ``time.sleep`` because other
-    timing-sensitive tests in the suite (transport TX timeout,
-    SSE ping cadence, debounce) would break if we leaked a no-op
-    sleep into them.
-    """
-
-    def __enter__(self):
-        from racelink.services import rf_migration_service as _mod
-        import time as _time
-
-        # The migration service imports ``time`` at module load and
-        # uses ``time.sleep(...)`` via the module attribute. Replacing
-        # ``_mod.time`` with a small shim that intercepts only
-        # ``sleep`` keeps every *other* ``time`` API working and
-        # leaves the global ``time`` module untouched.
-        self._mod = _mod
-        self._orig_time = _mod.time
-
-        class _NoSleepShim:
-            sleep = staticmethod(lambda _seconds: None)
-
-            def __getattr__(self, name):
-                return getattr(_time, name)
-
-        _mod.time = _NoSleepShim()
-        return self
-
-    def __exit__(self, *_a):
-        self._mod.time = self._orig_time
+def _no_sleep():
+    """Without the 4 s that a restart gets."""
+    return mock.patch.object(rf_migration_service, "_REBOOT_WAIT_S", 0.0)
 
 
 # ---- Per-device / per-group migration (Stage 4 follow-up) -----------
@@ -875,7 +844,7 @@ class MigrateDevicesToTests(unittest.TestCase):
 
         class _CapturingGateway(_FakeGatewayService):
             def set_node_rf_config(self, mac, rf_config, *,
-                                   transport=None, timeout_s=None):
+                                   transport=None, timeout_s=None, on_wait=None):
                 # Freeze the call-site values so the assertions below
                 # see what the wire-push observed, not what the
                 # subsequent code paths set up.

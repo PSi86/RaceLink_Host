@@ -51,6 +51,7 @@ class ConfigService:
         recv3=b"\xFF\xFF\xFF",
         wait_for_ack: bool = False,
         timeout_s: Optional[float] = None,
+        on_wait=None,
     ):
         """Emit one OPC_CONFIG packet via the gateway service.
 
@@ -86,6 +87,7 @@ class ConfigService:
             recv3=recv3,
             wait_for_ack=wait_for_ack,
             timeout_s=timeout_s,
+            on_wait=on_wait,
         )
 
     def read_config(

@@ -59,7 +59,6 @@ Out of scope for Part E (Stage-3 follow-ups):
 from __future__ import annotations
 
 import logging
-import time
 from typing import Iterable, Optional
 
 from ..domain.group_numbers import is_gap
@@ -68,6 +67,7 @@ from ..domain.network_boundary import (
     validate_network_kind_match,
 )
 from ..domain.rf_channels import refresh_channel_id
+from .wait_report import wait_for_restart
 
 logger = logging.getLogger(__name__)
 
@@ -122,7 +122,9 @@ def _rf_equal(a: Optional[dict], b: Optional[dict]) -> bool:
     return all(na[f] == nb[f] for f in _RF_FIELDS)
 
 
-def devices_on_channel(controller, macs: Iterable[str], transport=None) -> set[str]:
+def devices_on_channel(
+    controller, macs: Iterable[str], transport=None, *, on_wait=None, on_found=None,
+) -> set[str]:
     """Return those of ``macs`` that answer on the gateway's current channel.
 
     A restarted node has no group and answers a discovery for group 0. A node
@@ -130,21 +132,32 @@ def devices_on_channel(controller, macs: Iterable[str], transport=None) -> set[s
     discovery; it is asked directly. Both are repeated while a node is missing.
     The discovery also runs for an empty ``macs``: it brings back nodes that
     waited on this channel.
+
+    ``on_found``: called as ``(found, wanted)`` whenever the next question
+    follows. ``on_wait``: see :mod:`racelink.services.wait_report`.
     """
     missing = {str(m or "").strip().upper() for m in macs}
     missing.discard("")
+    wanted = len(missing)
     heard: set[str] = set()
     # One gateway only: an answer through another one proves nothing.
     kwargs = {} if transport is None else {"transport": transport}
+
+    def next_question():
+        if on_found is not None:
+            on_found(len(heard), wanted)
+
     for _ in range(_SEARCH_ROUNDS):
+        next_question()
         try:
-            reply = controller.discovery_service.discover_devices(group_filter=0, **kwargs)
+            reply = controller.discovery_service.discover_devices(group_filter=0, on_wait=on_wait, **kwargs)
             heard |= missing & {str(m).strip().upper() for m in reply.get("responders") or ()}
         except Exception:
             logger.exception("devices_on_channel: discover_devices raised")
         for mac in sorted(missing - heard):
+            next_question()
             try:
-                if controller.gateway_service.query_node_rf_config(mac, attempts=1).get("ok"):
+                if controller.gateway_service.query_node_rf_config(mac, attempts=1, on_wait=on_wait).get("ok"):
                     heard.add(mac)
             except Exception:
                 logger.exception("devices_on_channel: query_node_rf_config raised for %s", mac)
@@ -205,6 +218,7 @@ class RfMigrationService:
         *,
         force_offline: bool = False,
         progress_cb=None,
+        on_wait=None,
     ) -> dict:
         """Run the four-phase migration for ``network_id`` onto
         ``target_rf_config``. Returns a result dict; the host's
@@ -218,7 +232,8 @@ class RfMigrationService:
 
         ``progress_cb({"stage": ..., "index": int, "total": int,
         "mac": str?})`` is invoked at every phase boundary and once
-        per device push.
+        per device push. ``index`` is the step that begins, counted from
+        1. ``on_wait``: see :mod:`racelink.services.wait_report`.
         """
         target = _normalize_rf_config(target_rf_config)
         if target is None:
@@ -352,7 +367,7 @@ class RfMigrationService:
             )
             try:
                 push_result = gw.set_node_rf_config(
-                    mac, target, transport=transport,
+                    mac, target, transport=transport, on_wait=on_wait,
                 )
             except Exception:
                 logger.exception(
@@ -400,14 +415,14 @@ class RfMigrationService:
         # The reboot drops the USB link; the controller's reconnect
         # path re-opens it. We sleep the canonical reboot window and
         # then trust the existing reconnect machinery.
-        time.sleep(_REBOOT_WAIT_S)
+        self._emit_progress(
+            progress_cb, stage="gateway-restart",
+            index=2 + len(push_set), total=3 + len(push_set),
+        )
+        wait_for_restart(_REBOOT_WAIT_S, on_wait, transport)
 
         # ---- Phase 3 — Verification -----------------------------------
         result["stage"] = "verification"
-        self._emit_progress(
-            progress_cb, stage="verification",
-            index=2 + len(push_set), total=3 + len(push_set),
-        )
         # A re-enumerated USB gateway comes back as a new transport object.
         heard = devices_on_channel(
             self.controller,
@@ -416,6 +431,12 @@ class RfMigrationService:
                 if e["status"] == "pushed" or ack_missing(e)
             ],
             self.controller.transport_for_network(network_id) or transport,
+            on_wait=on_wait,
+            on_found=lambda found, wanted: self._emit_progress(
+                progress_cb, stage="verification",
+                index=3 + len(push_set), total=3 + len(push_set),
+                found=found, wanted=wanted,
+            ),
         )
 
         verified: list[str] = []
@@ -512,6 +533,7 @@ class RfMigrationService:
         *,
         offline_mode: str = "skip",
         progress_cb=None,
+        on_wait=None,
     ) -> dict:
         """Move a subset of devices from their current networks onto
         ``target_network_id``.
@@ -686,7 +708,7 @@ class RfMigrationService:
 
             try:
                 push_result = gw.set_node_rf_config(
-                    mac, target_rf, transport=source_transport,
+                    mac, target_rf, transport=source_transport, on_wait=on_wait,
                 )
             except Exception:
                 logger.exception(
@@ -714,13 +736,17 @@ class RfMigrationService:
         unanswered = [e["mac"] for e in per_device if ack_missing(e)]
         target_transport = self.controller.transport_for_network(target_network_id)
         if unanswered and target_transport is not None:
-            self._emit_progress(
-                progress_cb, stage="verification",
-                index=len(push_set) + len(offline_set),
-                total=len(push_set) + len(offline_set),
+            steps = len(push_set) + len(offline_set) + 2
+            self._emit_progress(progress_cb, stage="device-restart", index=steps - 1, total=steps)
+            wait_for_restart(_REBOOT_WAIT_S, on_wait, target_transport)
+            heard = devices_on_channel(
+                self.controller, unanswered, target_transport,
+                on_wait=on_wait,
+                on_found=lambda found, wanted: self._emit_progress(
+                    progress_cb, stage="verification", index=steps, total=steps,
+                    found=found, wanted=wanted,
+                ),
             )
-            time.sleep(_REBOOT_WAIT_S)
-            heard = devices_on_channel(self.controller, unanswered, target_transport)
             for entry in per_device:
                 if entry["mac"] in heard:
                     count_as_moved(entry, result["summary"])
@@ -752,6 +778,7 @@ class RfMigrationService:
         *,
         offline_mode: str = "skip",
         progress_cb=None,
+        on_wait=None,
     ) -> dict:
         """Move every member device of each ``group_id`` onto
         ``target_network_id`` and flip each group's own ``network_id``.
@@ -883,6 +910,7 @@ class RfMigrationService:
             target_network_id, member_macs,
             offline_mode=offline_mode,
             progress_cb=progress_cb,
+            on_wait=on_wait,
         )
         result["group_ids"] = clean_gids
 

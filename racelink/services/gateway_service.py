@@ -65,6 +65,7 @@ from .pending_requests import (
     PendingMatcherRegistry,
 )
 from . import rf_timing
+from .wait_report import report_wait
 
 logger = logging.getLogger(__name__)
 
@@ -400,6 +401,7 @@ class GatewayService:
         per_attempt_timeout_s: Optional[float] = None,
         retry_delay_s: Optional[float] = None,
         transport=None,
+        on_wait=None,
     ) -> tuple[list[dict], bool]:
         """Wait-for-reply with bounded retries on transient timeout.
 
@@ -424,6 +426,9 @@ class GatewayService:
         identical to the pre-Part-3 path. Callers that already chose a
         transport explicitly (e.g. ``setNodeGroupId``) pass it through
         so the matcher's ``gateway_id`` tag matches the actual sender.
+
+        ``on_wait``: told about every attempt, see
+        :mod:`racelink.services.wait_report`.
         """
         opcode7 = int(opcode7) & 0x7F
         n = int(attempts if attempts is not None else rf_timing.UNICAST_MAX_ATTEMPTS)
@@ -498,6 +503,10 @@ class GatewayService:
                 self.install_transport_hooks(transport=routed_transport)
                 send_fn()
                 return [], False
+            matcher.on_window = lambda _got, window_s, deadline, number=attempt + 1: report_wait(
+                on_wait, routed_transport, "reply", round=number, rounds=n, expected=1,
+                window_s=window_s, deadline=deadline,
+            )
             t0 = time.monotonic()
             gw_label = self._gateway_label_for_transport(routed_transport)
             logger.debug(
@@ -587,6 +596,7 @@ class GatewayService:
         recv3=b"\xFF\xFF\xFF",
         wait_for_ack: bool = False,
         timeout_s: Optional[float] = None,
+        on_wait=None,
     ):
         recv3_hex = recv3.hex().upper() if isinstance(recv3, (bytes, bytearray)) else ""
 
@@ -650,6 +660,7 @@ class GatewayService:
                 _send,
                 per_attempt_timeout_s=per_attempt,
                 transport=transport,
+                on_wait=on_wait,
             )
             if not events:
                 return False
@@ -1265,6 +1276,7 @@ class GatewayService:
         *,
         timeout_s: Optional[float] = None,
         transport=None,
+        on_wait=None,
     ) -> dict:
         """Push a new ``P_RfConfig`` to a node over LoRa (OPC_RF_CONFIG).
 
@@ -1343,6 +1355,7 @@ class GatewayService:
             _send,
             per_attempt_timeout_s=per_attempt,
             transport=transport,
+            on_wait=on_wait,
         )
         if not events:
             return {"ok": False, "error": "timeout"}
@@ -1359,6 +1372,7 @@ class GatewayService:
         *,
         timeout_s: Optional[float] = None,
         attempts: Optional[int] = None,
+        on_wait=None,
     ) -> dict:
         """Read back a node's currently active P_RfConfig over LoRa.
 
@@ -1408,6 +1422,7 @@ class GatewayService:
             attempts=attempts,
             per_attempt_timeout_s=per_attempt,
             transport=transport,
+            on_wait=on_wait,
         )
         if not events:
             return {"ok": False, "error": "timeout"}

@@ -49,7 +49,7 @@ class FakeGatewayService:
         self.calls.append(("gw", persist, dict(rf_config)))
         return dict(self.next_set_gateway_result)
 
-    def set_node_rf_config(self, mac, rf_config, *, timeout_s=None):
+    def set_node_rf_config(self, mac, rf_config, *, timeout_s=None, on_wait=None):
         self.calls.append(("node", mac, dict(rf_config)))
         return dict(self.next_set_node_result)
 
@@ -61,7 +61,7 @@ class FakeDiscoveryService:
         self.calls: list[dict] = []
         self._queue = list(responders_per_call or [])
 
-    def discover_devices(self, *, group_filter=255, target_device=None, add_to_group=-1):
+    def discover_devices(self, *, group_filter=255, target_device=None, add_to_group=-1, on_wait=None):
         self.calls.append({"group_filter": group_filter})
         if self._queue:
             responders = self._queue.pop(0)
@@ -204,7 +204,7 @@ class CaseBMigrateTests(unittest.TestCase):
         )
         # First push succeeds, second fails.
         calls_state = {"n": 0}
-        def set_node(mac, rf_config, *, timeout_s=None):
+        def set_node(mac, rf_config, *, timeout_s=None, on_wait=None):
             calls_state["n"] += 1
             controller.gateway_service.calls.append(("node", mac, dict(rf_config)))
             if calls_state["n"] == 1:

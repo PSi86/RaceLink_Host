@@ -61,12 +61,12 @@ class TaskManager:
             self._broadcast("task", self.snapshot())
 
     def wait_reporter(self):
-        """For the ``on_wait`` of a search that runs in the current task.
+        """For the ``on_wait`` of whatever waits in the current task.
 
-        What the search is waiting for on each gateway becomes ``waits`` in the
-        task. ``remaining_s`` is worked out for every snapshot, like
-        ``elapsed_s``, so it needs no common clock with the browser. A report
-        that comes after the task has ended is dropped.
+        What it is waiting for on each gateway (``services/wait_report.py``)
+        becomes ``waits`` in the task. ``remaining_s`` is worked out for every
+        snapshot, like ``elapsed_s``, so it needs no common clock with the
+        browser. A report that comes after the task has ended is dropped.
         """
         with self._lock:
             task = self._task
@@ -80,6 +80,10 @@ class TaskManager:
             self._publish()
 
         return report
+
+    def step(self, meta: dict):
+        """The next step begins. What the one before was waiting for is over."""
+        self.update(meta=meta, waits={})
 
     def update(self, **updates):
         with self._lock:

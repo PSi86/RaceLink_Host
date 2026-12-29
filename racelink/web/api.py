@@ -98,6 +98,7 @@ def _apply_device_meta_updates(
     new_name,
     names: dict | None = None,
     progress_cb=None,
+    on_wait=None,
 ) -> dict:
     """Apply rename + regroup updates (plan P2-4, deadlock-fix; 2026-04-29 bulk-task refactor).
 
@@ -123,7 +124,8 @@ def _apply_device_meta_updates(
     ``progress_cb(index, total, mac, stage, message)`` is invoked
     once per iteration so the caller (a TaskManager runner) can
     update task meta + push a per-device SSE refresh. Pass ``None``
-    for the legacy synchronous shape.
+    for the legacy synchronous shape. ``on_wait``: see
+    :mod:`racelink.services.wait_report`.
 
     Returns a dict ``{changed, skipped_offline, timed_out, total}``
     instead of the bare int the pre-2026-04-29 version returned, so
@@ -185,7 +187,7 @@ def _apply_device_meta_updates(
             skipped_offline += 1
             continue
         try:
-            ok = ctx.rl_instance.setNodeGroupId(dev)
+            ok = ctx.rl_instance.setNodeGroupId(dev, on_wait=on_wait)
             if ok:
                 changed += 1
             else:
@@ -234,6 +236,7 @@ def _iterate_force_groups(
     sanity_check: bool = True,
     skip_offline: bool = False,
     progress_cb=None,
+    on_wait=None,
 ) -> dict:
     """Re-broadcast every device's stored groupId to the network.
 
@@ -288,7 +291,7 @@ def _iterate_force_groups(
             skipped_offline += 1
             continue
         try:
-            ok = ctx.rl_instance.setNodeGroupId(dev)
+            ok = ctx.rl_instance.setNodeGroupId(dev, on_wait=on_wait)
             if ok:
                 changed += 1
             else:
@@ -319,7 +322,7 @@ def _group_list(ctx) -> list:
     return ctx.group_repo.list() if ctx.group_repo is not None else ctx.rl_grouplist
 
 
-def _transfer_groups(ctx, devices: list, *, progress_cb=None) -> dict:
+def _transfer_groups(ctx, devices: list, *, progress_cb=None, on_wait=None) -> dict:
     """Tell each of ``devices`` its new group number.
 
     A device that is switched off or out of reach is not waited for. It stays
@@ -335,7 +338,7 @@ def _transfer_groups(ctx, devices: list, *, progress_cb=None) -> dict:
             outcome["skipped_offline"] += 1
             continue
         try:
-            ok = ctx.rl_instance.setNodeGroupId(dev)
+            ok = ctx.rl_instance.setNodeGroupId(dev, on_wait=on_wait)
         except Exception:
             # swallow-ok: the other devices still need theirs, and this one
             # stays marked.
@@ -1066,7 +1069,7 @@ def register_api_routes(bp, ctx):
             # Surface phase + per-device telemetry through the task
             # meta channel so the WebUI's migration wizard can render
             # a per-phase progress bar.
-            ctx.tasks.update(meta=dict(payload))
+            ctx.tasks.step(dict(payload))
 
         def _runner():
             return migration.migrate_network_to(
@@ -1074,6 +1077,7 @@ def register_api_routes(bp, ctx):
                 target_rf_config=target,
                 force_offline=force_offline,
                 progress_cb=_progress,
+                on_wait=ctx.tasks.wait_reporter(),
             )
 
         task = ctx.tasks.start(
@@ -1139,13 +1143,14 @@ def register_api_routes(bp, ctx):
 
         def _progress(**fields):
             try:
-                ctx.tasks.update(meta=dict(fields))
+                ctx.tasks.step(dict(fields))
             except Exception:
                 logger.debug("clear-master-persist progress raised", exc_info=True)
 
         def _runner():
             cleared, skipped, failed = [], [], []
-            for idx, dev in enumerate(members):
+            on_wait = ctx.tasks.wait_reporter()
+            for idx, dev in enumerate(members, start=1):
                 mac = str(getattr(dev, "addr", "") or "")
                 _progress(
                     stage="clearing", index=idx, total=len(members), mac=mac,
@@ -1157,7 +1162,7 @@ def register_api_routes(bp, ctx):
                 try:
                     res = cfg_service.send_config(
                         OPT_MAC_FILTER_PERSIST, data0=0,
-                        recv3=recv3, wait_for_ack=True,
+                        recv3=recv3, wait_for_ack=True, on_wait=on_wait,
                     )
                     acked = bool(res.get("ok")) if isinstance(res, dict) else bool(res)
                     if not acked:
@@ -1170,7 +1175,7 @@ def register_api_routes(bp, ctx):
                     if forget_master:
                         cfg_service.send_config(
                             OPT_FORGET_MASTER, data0=1,
-                            recv3=recv3, wait_for_ack=True,
+                            recv3=recv3, wait_for_ack=True, on_wait=on_wait,
                         )
                     cleared.append(mac)
                 except Exception as ex:
@@ -1362,7 +1367,7 @@ def register_api_routes(bp, ctx):
         def _progress(payload):
             meta = dict(payload)
             meta["group_ids"] = list(clean_gids)
-            ctx.tasks.update(meta=meta)
+            ctx.tasks.step(meta)
 
         def _runner():
             outcome = migration.migrate_groups_to(
@@ -1370,6 +1375,7 @@ def register_api_routes(bp, ctx):
                 group_ids=clean_gids,
                 offline_mode=offline_mode,
                 progress_cb=_progress,
+                on_wait=ctx.tasks.wait_reporter(),
             )
             _sse_refresh(
                 ctx,
@@ -1433,8 +1439,7 @@ def register_api_routes(bp, ctx):
         ctx.sse.ensure_transport_hooked(ctx.rl_instance)
 
         def _progress(payload):
-            # What the channel before was waiting for is not true any more.
-            ctx.tasks.update(meta=dict(payload), waits={})
+            ctx.tasks.step(dict(payload))
 
         def _runner():
             return scan.scan_region(
@@ -1794,7 +1799,7 @@ def register_api_routes(bp, ctx):
         ctx.sse.ensure_transport_hooked(rl)
 
         def _progress(progress):
-            ctx.tasks.update(meta={**progress, "case": case})
+            ctx.tasks.step({**progress, "case": case})
 
         if case == "B":
             def _runner():
@@ -1803,6 +1808,7 @@ def register_api_routes(bp, ctx):
                     new_rf_config=params["new_rf_config"],
                     target_macs=params.get("target_macs"),
                     progress_cb=_progress,
+                    on_wait=ctx.tasks.wait_reporter(),
                 )
             task = ctx.tasks.start("onboarding_case_b", _runner, meta={"case": "B"})
         else:  # case == "C"
@@ -1810,6 +1816,7 @@ def register_api_routes(bp, ctx):
                 return onboarding.case_c_align_gateway(
                     device_rf_config=params["device_rf_config"],
                     progress_cb=_progress,
+                    on_wait=ctx.tasks.wait_reporter(),
                 )
             task = ctx.tasks.start("onboarding_case_c", _runner, meta={"case": "C"})
 
@@ -2138,14 +2145,20 @@ def register_api_routes(bp, ctx):
                 # Selection-based "Get Status" is already a per-device
                 # series of unicasts — no retry pass needed (each
                 # device gets its full idle-timeout window already).
-                for mac in selection:
+                for index, mac in enumerate(selection, start=1):
+                    ctx.tasks.step({
+                        "groupId": group_id, "selectionCount": len(selection),
+                        "index": index, "total": len(selection), "addr": mac,
+                    })
                     dev = ctx.rl_instance.getDeviceFromAddress(mac)
                     if dev:
                         updated += int(ctx.rl_instance.getStatus(targetDevice=dev) or 0)
             else:
                 group_filter = int(group_id) if group_id is not None else 255
                 if status_service is not None:
-                    result = status_service.get_status(group_filter=group_filter) or {}
+                    result = status_service.get_status(
+                        group_filter=group_filter, on_wait=ctx.tasks.wait_reporter(),
+                    ) or {}
                     updated = int(result.get("updated") or 0)
                     retried = int(result.get("retried") or 0)
                     rr = result.get("retried_responders")
@@ -2292,7 +2305,7 @@ def register_api_routes(bp, ctx):
         def _progress(index, total, mac, stage, message):
             # Updates the task meta; the existing SSE ``task`` channel
             # delivers it to the frontend's ``updateTask`` handler.
-            ctx.tasks.update(meta={
+            ctx.tasks.step({
                 "stage": stage, "index": index, "total": total,
                 "addr": mac, "groupId": target_group,
                 "message": message,
@@ -2301,7 +2314,7 @@ def register_api_routes(bp, ctx):
         def _runner():
             outcome = _apply_device_meta_updates(
                 ctx, macs=macs, new_group=new_group, new_name=new_name,
-                names=names, progress_cb=_progress,
+                names=names, progress_cb=_progress, on_wait=ctx.tasks.wait_reporter(),
             )
             try:
                 ctx.rl_instance.save_to_db({"manual": True}, scopes=scopes_set)
@@ -2514,14 +2527,16 @@ def register_api_routes(bp, ctx):
             ensure_hooked(ctx.rl_instance)
 
         def _progress(index, total, mac, stage, message):
-            ctx.tasks.update(meta={
+            ctx.tasks.step({
                 "stage": stage, "index": index, "total": total,
                 "addr": mac, "message": message,
             })
 
         def _runner():
             try:
-                outcome = _transfer_groups(ctx, devices, progress_cb=_progress)
+                outcome = _transfer_groups(
+                    ctx, devices, progress_cb=_progress, on_wait=ctx.tasks.wait_reporter(),
+                )
                 _save_groups_quietly("transfer", scopes={state_scope.NONE})
                 return outcome
             finally:
@@ -2662,7 +2677,7 @@ def register_api_routes(bp, ctx):
         skip_offline = bool(body.get("skipOffline", False))
 
         def _progress(index, total, mac, stage, message):
-            ctx.tasks.update(meta={
+            ctx.tasks.step({
                 "stage": stage, "index": index, "total": total,
                 "addr": mac, "message": message,
             })
@@ -2674,6 +2689,7 @@ def register_api_routes(bp, ctx):
                 ctx, sanity_check=True,
                 skip_offline=skip_offline,
                 progress_cb=_progress,
+                on_wait=ctx.tasks.wait_reporter(),
             )
             _save_groups_quietly("force", scopes={state_scope.NONE})
             _sse_refresh(ctx, scopes_set)
@@ -2839,6 +2855,7 @@ def register_api_routes(bp, ctx):
                 recv3=recv3,
                 wait_for_ack=True,
                 timeout_s=6.0,
+                on_wait=ctx.tasks.wait_reporter(),
             )
             if not ok:
                 raise RuntimeError(f"ACK timeout for option 0x{int(option):02X}")

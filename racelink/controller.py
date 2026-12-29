@@ -1819,20 +1819,25 @@ class RaceLink_Host:
         result = self.status_service.get_status(group_filter=groupFilter, target_device=targetDevice)
         return int(result.get("updated", 0) or 0)
 
-    def setNodeGroupId(self, targetDevice: RL_Device, forceSet: bool = False, wait_for_ack: bool = True) -> bool:
+    def setNodeGroupId(
+        self, targetDevice: RL_Device, forceSet: bool = False, wait_for_ack: bool = True, on_wait=None,
+    ) -> bool:
         """Send the device the group the host has stored for it.
 
         One at a time per device: a repetition of the number before could
         otherwise arrive after the new one, and the answer to one could be
         taken for the answer to the other. The number is read when it is this
         call's turn, so the last call always sends the current one.
+
+        ``on_wait``: told about every attempt, see
+        :mod:`racelink.services.wait_report`.
         """
         with self._group_send_locks_guard:
             turn = self._group_send_locks.setdefault(str(targetDevice.addr).upper(), threading.Lock())
         with turn:
-            return self._send_group(targetDevice, wait_for_ack)
+            return self._send_group(targetDevice, wait_for_ack, on_wait)
 
-    def _send_group(self, targetDevice: RL_Device, wait_for_ack: bool) -> bool:
+    def _send_group(self, targetDevice: RL_Device, wait_for_ack: bool, on_wait=None) -> bool:
         # Stage 2 Part 3: route the SET_GROUP through the transport that
         # owns this device's network. At N=1 ``transport_for_device``
         # falls back to the only attached transport — behaviour is
@@ -1873,7 +1878,7 @@ class RaceLink_Host:
             return True
 
         events, _ = self.gateway_service.send_and_wait_with_retries(
-            recv3, LP.OPC_SET_GROUP, _send, transport=transport,
+            recv3, LP.OPC_SET_GROUP, _send, transport=transport, on_wait=on_wait,
         )
         if not events:
             logger.warning("No ACK_OK for SET_GROUP to %s (timeout)", targetDevice.addr)
@@ -2182,6 +2187,7 @@ class RaceLink_Host:
         recv3=b"\xFF\xFF\xFF",
         wait_for_ack: bool = False,
         timeout_s: Optional[float] = None,
+        on_wait=None,
     ):
         """Compatibility entrypoint forwarding config writes to ConfigService.
 
@@ -2199,6 +2205,7 @@ class RaceLink_Host:
             recv3=recv3,
             wait_for_ack=wait_for_ack,
             timeout_s=timeout_s,
+            on_wait=on_wait,
         )
 
     def _apply_config_update(self, dev: RL_Device, option: int, data0: int) -> None:

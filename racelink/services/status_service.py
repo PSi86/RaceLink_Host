@@ -40,8 +40,23 @@ from ..transport import LP, mac_last3_from_hex
 from ..transport.broadcast_fanout import broadcast_fanout, resolve_broadcast_transports
 from . import rf_timing
 from .pending_requests import PendingMatcher
+from .wait_report import report_wait
 
 logger = logging.getLogger(__name__)
+
+
+def _responders(events) -> set[str]:
+    """Who has answered, as MAC or as its last six digits."""
+    out: set[str] = set()
+    for ev in events:
+        mac6 = ev.get("mac6")
+        if isinstance(mac6, (bytes, bytearray)) and len(mac6) == 6:
+            out.add(bytes(mac6).hex().upper())
+            continue
+        sender3 = ev.get("sender3")
+        if isinstance(sender3, (bytes, bytearray)) and len(sender3) == 3:
+            out.add(bytes(sender3).hex().upper())
+    return out
 
 
 class StatusService:
@@ -55,12 +70,15 @@ class StatusService:
 
     # ---- public API -------------------------------------------------
 
-    def get_status(self, *, group_filter=255, target_device=None) -> dict:
+    def get_status(self, *, group_filter=255, target_device=None, on_wait=None) -> dict:
         """Poll device status. ``target_device`` selects a single-mac
         unicast path (routed via its bound transport); otherwise a
         broadcast OPC_STATUS fans out across every attached transport.
         Returns ``{"updated", "responders", "got_closed", "retried",
-        "retried_responders"}``."""
+        "retried_responders"}``.
+
+        ``on_wait``: told what the broadcast is waiting for on each gateway,
+        see :mod:`racelink.services.wait_report`."""
         self.gateway_service.install_transport_hooks()
 
         if target_device is not None:
@@ -99,7 +117,7 @@ class StatusService:
         # "thread stuck" scenario.
         fanout_results = broadcast_fanout(
             transports,
-            lambda t: self._get_status_broadcast_on_transport(t, group_filter),
+            lambda t: self._get_status_broadcast_on_transport(t, group_filter, on_wait),
             timeout_s=rf_timing.COLLECT_MAX_CEILING_S + 1.0,
             label="get_status_broadcast",
         )
@@ -159,7 +177,7 @@ class StatusService:
                 out.append(dev)
         return out
 
-    def _get_status_broadcast_on_transport(self, transport, group_filter) -> dict:
+    def _get_status_broadcast_on_transport(self, transport, group_filter, on_wait=None) -> dict:
         """Broadcast OPC_STATUS on a single transport; collect + mark
         offline only for devices bound to THAT transport. The matcher
         is scoped to the transport's ``ident_mac`` so replies leaking
@@ -169,9 +187,9 @@ class StatusService:
         A node that answers and has missed a change of its group gets it
         when the listening is over."""
         with self.gateway_service.hold_group_restores(getattr(transport, "ident_mac", None)):
-            return self._poll_transport(transport, group_filter)
+            return self._poll_transport(transport, group_filter, on_wait)
 
-    def _poll_transport(self, transport, group_filter) -> dict:
+    def _poll_transport(self, transport, group_filter, on_wait) -> dict:
         recv3 = b"\xFF\xFF\xFF"
         group_id = int(group_filter) & 0xFF
         transport_ident = getattr(transport, "ident_mac", None)
@@ -200,6 +218,14 @@ class StatusService:
             logger.debug("RaceLink: drain_events before get_status raised", exc_info=True)
 
         expected_count = len(snapshot_targets)
+
+        def report(number, heard, window_s=None, deadline=None, done=False):
+            report_wait(
+                on_wait, transport, "status", round=number, rounds=2, answered=len(heard),
+                expected=expected_count or None, window_s=window_s, deadline=deadline, done=done,
+            )
+
+        report(1, ())
         max_timeout_s = self.gateway_service.compute_collect_max_timeout(
             expected_count, ceiling_s=rf_timing.COLLECT_MAX_CEILING_S
         )
@@ -213,6 +239,7 @@ class StatusService:
             expected_count=expected_count if expected_count > 0 else 2**31,
             idle_timeout_s=rf_timing.COLLECT_IDLE_TIMEOUT_S,
             max_timeout_s=max_timeout_s,
+            on_window=lambda got, window_s, deadline: report(1, _responders(got), window_s, deadline),
         )
         replies, _reason = self.gateway_service.send_and_match(
             lambda: transport.send_get_status(recv3=recv3, group_id=group_id, flags=0),
@@ -220,15 +247,7 @@ class StatusService:
             transport=transport,
         )
 
-        responders: set[str] = set()
-        for ev in replies:
-            mac6 = ev.get("mac6")
-            if isinstance(mac6, (bytes, bytearray)) and len(mac6) == 6:
-                responders.add(bytes(mac6).hex().upper())
-                continue
-            sender3 = ev.get("sender3")
-            if isinstance(sender3, (bytes, bytearray)) and len(sender3) == 3:
-                responders.add(bytes(sender3).hex().upper())
+        responders = _responders(replies)
         updated = len(replies)
 
         # Per-device retry for previously-online targets that missed
@@ -250,7 +269,9 @@ class StatusService:
                 missing.append(dev)
             for dev in missing:
                 try:
-                    sub = self._get_status_unicast(dev)
+                    sub = self._get_status_unicast(
+                        dev, lambda _got, window_s, deadline: report(2, responders, window_s, deadline),
+                    )
                 except Exception:
                     logger.debug(
                         "RaceLink: per-device status retry failed for %r",
@@ -264,6 +285,8 @@ class StatusService:
                     retried_responders |= sub_resp
                     responders |= sub_resp
                     updated += int(sub.get("updated") or 0)
+
+        report(2 if retried else 1, responders, done=True)
 
         # mark_offline only for THIS transport's devices that didn't
         # answer (broadcast or retry). Other transports handle their
@@ -292,7 +315,7 @@ class StatusService:
 
     # ---- unicast ----------------------------------------------------
 
-    def _get_status_unicast(self, target_device) -> dict:
+    def _get_status_unicast(self, target_device, on_window=None) -> dict:
         """Unicast OPC_STATUS to a specific device. Routes via the
         device's bound transport (``transport_for_device``) and scopes
         the matcher to that transport's ``ident_mac`` so the reply
@@ -354,6 +377,7 @@ class StatusService:
             expected_count=expected_count,
             idle_timeout_s=rf_timing.COLLECT_IDLE_TIMEOUT_S,
             max_timeout_s=max_timeout_s,
+            on_window=on_window,
         )
         replies, _reason = self.gateway_service.send_and_match(
             lambda: routed_transport.send_get_status(
@@ -363,15 +387,7 @@ class StatusService:
             transport=routed_transport,
         )
 
-        responders: set[str] = set()
-        for ev in replies:
-            mac6 = ev.get("mac6")
-            if isinstance(mac6, (bytes, bytearray)) and len(mac6) == 6:
-                responders.add(bytes(mac6).hex().upper())
-                continue
-            sender3 = ev.get("sender3")
-            if isinstance(sender3, (bytes, bytearray)) and len(sender3) == 3:
-                responders.add(bytes(sender3).hex().upper())
+        responders = _responders(replies)
         updated = len(replies)
 
         if updated == 0:

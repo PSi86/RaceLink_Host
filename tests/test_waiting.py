@@ -12,6 +12,7 @@ from unittest import mock
 
 from racelink.services import channel_scan_service, rf_timing
 from racelink.services.pending_requests import PendingMatcher, PendingMatcherRegistry
+from racelink.services.wait_report import wait_for_restart
 from racelink.transport import LP
 from racelink.web.tasks import TaskManager
 from tests.test_group_restore import GW_A, GW_B, NODE_1, NODE_2, NODE_3, RF_CONFIG_MAIN, Radio
@@ -87,6 +88,17 @@ class MatcherWindowTests(unittest.TestCase):
         )
         threading.Timer(0.02, answer).start()
         self.assertEqual((matcher.wait(), len(matcher.collected)), ("idle", 1))
+
+
+class RestartTests(unittest.TestCase):
+    def test_a_restart_gets_its_time_and_says_so(self):
+        seen = []
+        start = time.monotonic()
+        wait_for_restart(0.1, lambda transport, state: seen.append((transport, state)), "gw")
+        self.assertGreaterEqual(time.monotonic() - start, 0.09)
+        [(transport, state)] = seen
+        self.assertEqual((transport, state["kind"], state["window_s"], state["done"]), ("gw", "restart", 0.1, False))
+        self.assertAlmostEqual(state["deadline"], start + 0.1, delta=0.03)
 
 
 class TaskWaitTests(unittest.TestCase):

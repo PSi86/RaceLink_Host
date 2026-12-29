@@ -36,11 +36,11 @@ Scan that lands in Stage 3.
 from __future__ import annotations
 
 import logging
-import time
 from typing import Iterable, Optional
 
 from ..transport.framing import mac_last3_from_hex
 from .rf_migration_service import ack_missing, count_as_moved, devices_on_channel
+from .wait_report import wait_for_restart
 
 logger = logging.getLogger(__name__)
 
@@ -184,6 +184,7 @@ class OnboardingService:
         new_rf_config: dict,
         target_macs: Optional[Iterable[str]] = None,
         progress_cb=None,
+        on_wait=None,
     ) -> dict:
         """Five-phase migration with the canonical "Devices ZUERST,
         Gateway DANACH" ordering.
@@ -212,7 +213,7 @@ class OnboardingService:
         }
 
         # Phase 1 — Volatile gateway switch to OLD settings.
-        self._emit_progress(progress_cb, stage="gw-volatile-old", index=0, total=5)
+        self._emit_progress(progress_cb, stage="gw-volatile-old", index=1, total=6)
         result["stage"] = "gw-volatile-old"
         gw_old = gateway.set_gateway_rf_config(old_rf_config, persist=False)
         if not gw_old.get("ok"):
@@ -221,11 +222,11 @@ class OnboardingService:
             return result
 
         # Phase 2 — Discover on OLD channel.
-        self._emit_progress(progress_cb, stage="discover-old", index=1, total=5)
+        self._emit_progress(progress_cb, stage="discover-old", index=2, total=6)
         result["stage"] = "discover-old"
         discovered_macs: set[str] = set()
         try:
-            disc = self.discovery_service.discover_devices(group_filter=0)
+            disc = self.discovery_service.discover_devices(group_filter=0, on_wait=on_wait)
             for mac in disc.get("responders") or ():
                 m = str(mac).strip().upper()
                 if len(m) == 12:
@@ -239,12 +240,11 @@ class OnboardingService:
         push_set = (set(targets) & discovered_macs) if targets else discovered_macs
 
         # Phase 3 — Per-node OPC_RF_CONFIG push.
-        self._emit_progress(progress_cb, stage="push", index=2, total=5)
         result["stage"] = "push"
-        for idx, mac in enumerate(sorted(push_set)):
-            self._emit_progress(progress_cb, stage="push", index=idx, total=len(push_set), mac=mac)
+        for mac in sorted(push_set):
+            self._emit_progress(progress_cb, stage="push", index=3, total=6, mac=mac)
             try:
-                push = gateway.set_node_rf_config(mac, new_rf_config)
+                push = gateway.set_node_rf_config(mac, new_rf_config, on_wait=on_wait)
             except Exception:
                 logger.exception("onboarding case_b: set_node_rf_config raised for %s", mac)
                 push = {"ok": False, "error": "exception"}
@@ -273,7 +273,7 @@ class OnboardingService:
         # Phase 4 — Persist gateway switch to NEW settings. The gateway
         # ACKs the EV_RF_CHANGED then reboots; the host's existing
         # reconnect logic re-discovers the USB device.
-        self._emit_progress(progress_cb, stage="gw-persist-new", index=3, total=5)
+        self._emit_progress(progress_cb, stage="gw-persist-new", index=4, total=6)
         result["stage"] = "gw-persist-new"
         gw_new = gateway.set_gateway_rf_config(new_rf_config, persist=True)
         if not gw_new.get("ok"):
@@ -282,15 +282,19 @@ class OnboardingService:
             return result
 
         # Phase 5 — Wait for the gateway to come back, then re-discover.
-        self._emit_progress(progress_cb, stage="wait-reboot", index=4, total=5)
+        self._emit_progress(progress_cb, stage="wait-reboot", index=5, total=6)
         result["stage"] = "wait-reboot"
-        time.sleep(_REBOOT_WAIT_S)
+        wait_for_restart(_REBOOT_WAIT_S, on_wait, getattr(self.controller, "transport", None))
         seen_after = devices_on_channel(
             self.controller,
             [
                 e["mac"] for e in result["per_device"]
                 if e["status"] == "pushed" or ack_missing(e)
             ],
+            on_wait=on_wait,
+            on_found=lambda found, wanted: self._emit_progress(
+                progress_cb, stage="verification", index=6, total=6, found=found, wanted=wanted,
+            ),
         )
 
         # Anything we pushed that didn't come back on the new channel
@@ -318,6 +322,7 @@ class OnboardingService:
         *,
         device_rf_config: dict,
         progress_cb=None,
+        on_wait=None,
     ) -> dict:
         """Gateway-only switch to the device-side settings.
 
@@ -337,7 +342,7 @@ class OnboardingService:
             "stranded": [],
             "summary": {},
         }
-        self._emit_progress(progress_cb, stage="gw-persist", index=0, total=2)
+        self._emit_progress(progress_cb, stage="gw-persist", index=1, total=3)
         result["stage"] = "gw-persist"
         gw = gateway.set_gateway_rf_config(device_rf_config, persist=True)
         if not gw.get("ok"):
@@ -345,11 +350,12 @@ class OnboardingService:
             result["stage"] = "gw-persist-failed"
             return result
 
-        self._emit_progress(progress_cb, stage="wait-reboot", index=1, total=2)
+        self._emit_progress(progress_cb, stage="wait-reboot", index=2, total=3)
         result["stage"] = "wait-reboot"
-        time.sleep(_REBOOT_WAIT_S)
+        wait_for_restart(_REBOOT_WAIT_S, on_wait, getattr(self.controller, "transport", None))
+        self._emit_progress(progress_cb, stage="verification", index=3, total=3)
         try:
-            disc = self.discovery_service.discover_devices(group_filter=0)
+            disc = self.discovery_service.discover_devices(group_filter=0, on_wait=on_wait)
             result["summary"]["discovered"] = len(disc.get("responders") or ())
         except Exception:
             logger.exception("onboarding case_c: post-reboot discover_devices raised")
