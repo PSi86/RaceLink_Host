@@ -41,7 +41,11 @@ from ..domain import create_device, default_device_name, get_dev_type_info, stat
 from ..domain.group_numbers import group_exists
 from ..protocol import opcode_name as protocol_opcode_name
 from ..protocol import request_direction, response_opcode, response_policy, rules as protocol_rules
-from ..transport.broadcast_fanout import broadcast_fanout, resolve_broadcast_transports
+from ..transport.broadcast_fanout import (
+    broadcast_fanout,
+    resolve_broadcast_transports,
+    resolve_group_transports,
+)
 from ..transport.broadcast_target import BroadcastTarget
 from ..transport.framing import mac_last3_from_hex
 from ..transport.gateway_events import (
@@ -60,6 +64,7 @@ from ..transport.gateway_events import (
     RF_CHANGE_OK,
     RF_CHANGE_REASON_NAME,
 )
+from ..transport.send_retry import was_busy
 from .pending_requests import (
     PendingMatcher,
     PendingMatcherRegistry,
@@ -672,7 +677,7 @@ class GatewayService:
 
     def send_sync(self, ts24, brightness, recv3=b"\xFF\xFF\xFF", *,
                   trigger_armed: bool = False,
-                  target: Optional[BroadcastTarget] = None):
+                  target: Optional[BroadcastTarget] = None) -> bool:
         """Send an ``OPC_SYNC`` clock-tick packet.
 
         Unicast (``recv3 != FFFFFF``) routes via ``transport_for_device``
@@ -703,6 +708,8 @@ class GatewayService:
         ``trigger_armed`` adds ``SYNC_FLAG_TRIGGER_ARMED`` to the
         wire body (operator-driven sync that materialises pending
         arm-on-sync state). Autosync MUST leave it ``False``.
+
+        Returns ``True`` if every addressed gateway has sent it.
         """
         from ..protocol.packets import SYNC_FLAG_TRIGGER_ARMED
         flags = SYNC_FLAG_TRIGGER_ARMED if trigger_armed else 0
@@ -726,10 +733,10 @@ class GatewayService:
                 routed = self.transport
             if routed is None:
                 logger.warning("sendSync: communicator not ready")
-                return
-            routed.send_sync(recv3=recv3_b, ts24=ts24_int,
-                             brightness=brightness_int, flags=flags)
-            return
+                return False
+            outcome = routed.send_sync(recv3=recv3_b, ts24=ts24_int,
+                                       brightness=brightness_int, flags=flags)
+            return outcome is None or bool(outcome) or was_busy(outcome)
 
         # Broadcast: resolve target → transports, then fan out in parallel.
         transports = resolve_broadcast_transports(
@@ -738,9 +745,9 @@ class GatewayService:
             fallback_transport=self.transport,
         )
         if not transports:
-            return
+            return False
 
-        broadcast_fanout(
+        results = broadcast_fanout(
             transports,
             lambda t: t.send_sync(
                 recv3=recv3_b, ts24=ts24_int,
@@ -748,10 +755,20 @@ class GatewayService:
             ),
             label="send_sync",
         )
+        # A busy gateway refuses the SYNC, but keeps it and sends it itself as
+        # soon as it is free. Sending it again would only delay that.
+        sent = [r.ok or was_busy(r.outcome) for r in results]
+        for result, was_sent in zip(results, sent):
+            if not was_sent:
+                logger.warning(
+                    "send_sync: not sent by gateway %s (%s)", getattr(result.transport, "ident_mac", None),
+                    result.error or getattr(result.outcome, "code", "") or "no result in time",
+                )
         watch = getattr(self.controller, "dimming_watch", None)
         if trigger_armed and watch is not None:
             for transport in transports:
                 watch.sync_sent(transport)
+        return all(sent)
 
     def send_stream(
         self,
@@ -780,25 +797,55 @@ class GatewayService:
         # one, not the singleton primary. Without this, on N≥2 gateways
         # the wire goes out the wrong radio and the stream silently
         # never reaches the targets.
-        transport = None
-        try:
-            if device is not None:
+        if device is not None:
+            transport = None
+            try:
                 addr = str(getattr(device, "addr", "") or "")
                 if addr:
                     transport = self.controller.transport_for_device(addr)
-            elif groupId is not None:
-                transport = self.controller.transport_for_group(int(groupId))
-        except Exception:
-            logger.debug(
-                "sendStream: transport routing raised", exc_info=True,
-            )
-            transport = None
-        if transport is None:
-            transport = self.transport
-        if transport is None:
-            logger.warning("sendStream: communicator not ready")
-            return {}
+            except Exception:
+                logger.debug(
+                    "sendStream: transport routing raised", exc_info=True,
+                )
+            if transport is None:
+                if len(getattr(self.controller, "transports", None) or ()) > 1:
+                    logger.warning(
+                        "sendStream: not sent to %s, %s", device.addr,
+                        self.controller._no_route_hint(getattr(device, "network_id", None)),
+                    )
+                    return {"expected": 1, "acked": 0}
+                transport = self.transport
+            if transport is None:
+                logger.warning("sendStream: communicator not ready")
+                return {}
+            return self._stream_on(transport, payload, groupId, device, retries, timeout_s, None)
 
+        assert groupId is not None  # narrowed by the guard above
+        routes = resolve_group_transports(
+            self.controller, int(groupId), label="sendStream", fallback_transport=self.transport,
+        )
+        if len(routes) <= 1:
+            if not routes:
+                return {}
+            return self._stream_on(routes[0], payload, groupId, None, retries, timeout_s, expected_devices)
+        # Group 0 is in no network, its devices can be in several.
+        with self._state_lock():
+            pool = list(expected_devices) if expected_devices is not None else [
+                dev for dev in self.controller.device_repository.list() if int(dev.groupId or 0) == int(groupId)
+            ]
+        total = {"expected": 0, "acked": 0}
+        for route in routes:
+            part = self._stream_on(route, payload, groupId, None, retries, timeout_s, [
+                dev for dev in pool if self.controller.transport_for_device(dev.addr) is route
+            ])
+            total = {key: total[key] + part.get(key, 0) for key in total}
+        return total
+
+    def _stream_on(
+        self, transport, payload: bytes, groupId: Optional[int], device, retries: int, timeout_s: float,
+        expected_devices,
+    ) -> dict[str, int]:
+        """:meth:`send_stream` on one gateway."""
         self.install_transport_hooks(transport=transport)
 
         # For OPC_STREAM the host provides one logical payload. The gateway is

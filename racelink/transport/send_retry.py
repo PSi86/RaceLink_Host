@@ -15,11 +15,16 @@ SEND_ATTEMPTS = 3
 RETRY_DELAY_S = 0.06
 
 
+def was_busy(outcome: Any) -> bool:
+    """The gateway has refused the message because another one is on the air."""
+    return (getattr(outcome, "code", ""), getattr(outcome, "reason", 0)) == ("REJECTED", LP.TX_REJECT_TXPENDING)
+
+
 def send_when_free(send: Callable[[], Any], *, retry_delay_s: float = RETRY_DELAY_S) -> Any:
     """Call ``send`` up to three times while the gateway is busy; return the last outcome."""
     outcome = send()
     for _ in range(SEND_ATTEMPTS - 1):
-        if outcome or (outcome.code, outcome.reason) != ("REJECTED", LP.TX_REJECT_TXPENDING):
+        if not was_busy(outcome):
             break
         time.sleep(retry_delay_s)
         outcome = send()

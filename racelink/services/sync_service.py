@@ -48,7 +48,7 @@ class SyncService:
 
     def send_sync(self, ts24, brightness, recv3=b"\xFF\xFF\xFF", *,
                   trigger_armed: bool = False,
-                  target: Optional[BroadcastTarget] = None):
+                  target: Optional[BroadcastTarget] = None) -> bool:
         # Readiness check: refuse to send when no transport is attached
         # at all. Multi-network deployments where one transport is
         # mid-reconnect still get a tick on the remaining radios — the
@@ -57,8 +57,8 @@ class SyncService:
         transports = list(getattr(self.controller, "transports", None) or [])
         if not transports and self.transport is None:
             logger.warning("sendSync: communicator not ready")
-            return
-        self.gateway_service.send_sync(
+            return False
+        return self.gateway_service.send_sync(
             ts24, brightness,
             recv3=recv3,
             trigger_armed=trigger_armed,

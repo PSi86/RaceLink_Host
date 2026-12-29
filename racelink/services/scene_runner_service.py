@@ -533,13 +533,12 @@ class SceneRunnerService:
             # level scope unconditionally. The empty-explicit guard
             # above already routed away from this path so we never
             # widen back to all_attached on a degenerate scope.
-            self.sync_service.send_sync(
+            return bool(self.sync_service.send_sync(
                 ts24,
                 payload.get("brightness", 0),
                 trigger_armed=bool(payload.get("trigger_armed", False)),
                 target=self._current_broadcast_scope,
-            )
-            return True
+            ))
         if sender == "send_startblock":
             method = getattr(self.controller, "sendStartblockControl", None)
             if method is None:

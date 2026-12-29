@@ -20,6 +20,7 @@ from racelink.services.control_service import ControlService
 from racelink.services.scene_runner_service import SceneRunnerService
 from racelink.transport.gateway_events import TX_REJECT_TXPENDING
 from racelink.transport.gateway_serial import SendOutcome
+from racelink.transport.send_retry import SEND_ATTEMPTS
 
 
 class _FakeDevice:
@@ -95,8 +96,9 @@ class _RecordingControlService:
 
 
 class _RecordingSyncService:
-    def __init__(self):
+    def __init__(self, sent=True):
         self.sync_calls = []
+        self.sent = sent
 
     def send_sync(self, ts24, brightness, recv3=b"\xFF\xFF\xFF", *,
                   trigger_armed=False, target=None):
@@ -107,6 +109,7 @@ class _RecordingSyncService:
             "trigger_armed": trigger_armed,
             "target": target,
         })
+        return self.sent
 
 
 class _StubRlPresets:
@@ -329,6 +332,12 @@ class SceneRunnerDispatchTests(_SceneFixture):
         # scenes silently stop firing armed effects under the new SYNC
         # protocol — this assertion is the regression guard.
         self.assertTrue(sync.sync_calls[0]["trigger_armed"])
+
+    def test_sync_that_was_not_sent_is_a_failure(self):
+        self.scenes.create(label="Sy", actions=[{"kind": KIND_SYNC}])
+        runner, _ = _make_runner(scenes=self.scenes, sync_service=_RecordingSyncService(sent=False))
+        result = runner.run("sy")
+        self.assertEqual([(a.ok, a.error) for a in result.actions], [(False, "send_failed")])
 
     def test_delay_action_blocks_via_sleep_helper(self):
         self.scenes.create(label="D", actions=[{"kind": KIND_DELAY, "duration_ms": 750}])
@@ -1388,10 +1397,10 @@ class SceneRunnerTotalDurationTests(_SceneFixture):
 
 
 class RefusedMessageTests(_SceneFixture):
-    """A scene with the real ControlService and a gateway that refuses once."""
+    """A scene with the real ControlService and a gateway that is busy."""
 
-    def _run(self, *, stop_on_error):
-        outcomes = [SendOutcome.rejected(TX_REJECT_TXPENDING), SendOutcome.success()]
+    def _run(self, *, stop_on_error, refusals=SEND_ATTEMPTS):
+        outcomes = [SendOutcome.rejected(TX_REJECT_TXPENDING)] * refusals + [SendOutcome.success()] * 2
         sent = []
 
         class Transport:
@@ -1424,16 +1433,21 @@ class RefusedMessageTests(_SceneFixture):
         )
         return runner.run("x"), sent
 
+    def test_a_short_collision_is_repeated(self):
+        result, sent = self._run(stop_on_error=True, refusals=1)
+        self.assertEqual(sent, [11, 11, 12])
+        self.assertTrue(result.ok)
+
     def test_stops_the_scene(self):
         result, sent = self._run(stop_on_error=True)
-        self.assertEqual(sent, [11])
+        self.assertEqual(sent, [11] * SEND_ATTEMPTS)
         self.assertFalse(result.ok)
         self.assertEqual(result.aborted_at_index, 0)
         self.assertEqual([a.error for a in result.actions], ["send_failed", "skipped: aborted"])
 
     def test_plays_on_without_stop_on_error_and_shows_the_failure(self):
         result, sent = self._run(stop_on_error=False)
-        self.assertEqual(sent, [11, 12])
+        self.assertEqual(sent, [11] * SEND_ATTEMPTS + [12])
         self.assertFalse(result.ok)
         self.assertEqual([a.state for a in result.actions], ["error", "ok"])
 

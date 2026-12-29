@@ -170,6 +170,42 @@ def broadcast_fanout(
     return results
 
 
+def resolve_group_transports(controller: Any, group_id: int, *, label: str, fallback_transport: Any = None) -> list:
+    """The gateways a message to one group goes to.
+
+    A group with members is in one network, so that is one gateway, or none if
+    that network has none: a message on another network reaches nobody. Group 0
+    and 255 are in no network; their message goes to the networks of their
+    devices. For a group without devices it does not matter, nobody listens.
+    """
+    try:
+        routed = controller.transport_for_group(group_id)
+    except Exception:
+        # swallow-ok: decided below, and a single gateway always works
+        logger.debug("%s: routing of group %r raised", label, group_id, exc_info=True)
+        routed = None
+    if routed is not None:
+        return [routed]
+
+    attached = list(getattr(controller, "transports", None) or ())
+    if len(attached) > 1:
+        group = next((g for no, g in enumerate(controller.group_repository.list()) if no == group_id), None)
+        network_id = getattr(group, "network_id", None)
+        if network_id:
+            logger.warning("%s: group %d was not sent, %s", label, group_id, controller._no_route_hint(network_id))
+            return []
+        networks = {
+            dev.network_id for dev in controller.device_repository.list()
+            if group_id in (255, dev.groupId) and dev.network_id
+        }
+        if networks:
+            return resolve_broadcast_transports(controller, BroadcastTarget.from_ids(sorted(networks)), label=label)
+    if fallback_transport is None:
+        logger.warning("%s: communicator not ready", label)
+        return []
+    return [fallback_transport]
+
+
 def resolve_broadcast_transports(
     controller: Any,
     target: Optional[BroadcastTarget],

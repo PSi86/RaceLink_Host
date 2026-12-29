@@ -23,10 +23,13 @@ from ..domain import USER_FLAG_KEYS, build_flags_byte
 from ..domain.flags import RL_FLAG_ARM_ON_SYNC, RL_FLAGS_STATE_MASK
 from ..transport import mac_last3_from_hex
 from ..transport.broadcast_fanout import (
+    FanoutResult,
     broadcast_fanout,
     resolve_broadcast_transports,
+    resolve_group_transports,
 )
 from ..transport.broadcast_target import BroadcastTarget
+from ..transport.send_retry import send_when_free
 
 logger = logging.getLogger(__name__)
 
@@ -53,36 +56,9 @@ class ControlService:
             return None
         return transport
 
-    def _transport_for_group_send(self, group_id, context: str):
-        """Stage 3 Part G: resolve the transport that owns the network
-        this group's broadcast should ride. Falls back to the
-        singleton at N=1 / for legacy unmigrated groups.
-
-        Returns ``None`` after logging when no transport is attached
-        — the call site bails the same way :meth:`_require_transport`
-        bails.
-        """
-        controller = getattr(self, "controller", None)
-        routed = None
-        if controller is not None:
-            try:
-                routed = controller.transport_for_group(group_id)
-            except Exception:
-                # swallow-ok: routing helper is best-effort; fall back
-                # to the singleton so single-gateway deployments
-                # always work even if the group repo is malformed.
-                routed = None
-        if routed is None:
-            routed = self.transport
-        if routed is None:
-            logger.warning("%s: communicator not ready", context)
-            return None
-        return routed
-
     def _transport_for_device_send(self, target_device, context: str):
         """Stage 3 Part G: resolve the transport bound to the
-        target_device's network. Same fallback pattern as
-        :meth:`_transport_for_group_send`.
+        target_device's network.
         """
         controller = getattr(self, "controller", None)
         routed = None
@@ -128,6 +104,10 @@ class ControlService:
             return None
         return routed
 
+    def _send(self, send, context: str) -> bool:
+        """Send to one device; repeated while the gateway is busy."""
+        return self._was_sent(send_when_free(send), context)
+
     @staticmethod
     def _was_sent(outcome, context: str) -> bool:
         """True if the gateway has sent the message; otherwise log the reason.
@@ -148,7 +128,7 @@ class ControlService:
                        context: str):
         """Run ``send(transport)`` on every gateway a group message goes to.
 
-        Without ``target`` that is the gateway of the group's network, with
+        Without ``target`` see :func:`resolve_group_transports`, with
         ``target`` those of all listed networks, in parallel.
 
         Returns ``(ok, reached)``. ``ok`` is True only if every one of them
@@ -157,26 +137,27 @@ class ControlService:
         new state.
         """
         if target is None:
-            transport = self._transport_for_group_send(group_id, context)
-            ok = transport is not None and self._was_sent(send(transport), context)
-            return ok, lambda _device: ok
-
-        transports = resolve_broadcast_transports(
-            self.controller, target, label=context, fallback_transport=self.transport,
-        )
-        results = broadcast_fanout(transports, send, label=context)
-        for result in results:
-            self._was_sent(result.outcome, context)
-        missed = [result.transport for result in results if not result.ok]
-        if not missed or len(missed) == len(results):
-            ok = bool(results) and not missed
+            transports = resolve_group_transports(
+                self.controller, group_id, label=context, fallback_transport=self.transport,
+            )
+        else:
+            transports = resolve_broadcast_transports(
+                self.controller, target, label=context, fallback_transport=self.transport,
+            )
+        if target is None and len(transports) == 1:
+            results = [FanoutResult(transports[0], outcome=send_when_free(lambda: send(transports[0])))]
+        else:
+            results = broadcast_fanout(transports, lambda t: send_when_free(lambda: send(t)), label=context)
+        sent = [r.transport for r in results if self._was_sent(r.outcome, context) and r.ok]
+        ok = bool(results) and len(sent) == len(results)
+        if len(getattr(self.controller, "transports", None) or ()) <= 1:
             return ok, lambda _device: ok
 
         def reached(device) -> bool:
             routed = self.controller.transport_for_network(getattr(device, "network_id", None))
-            return not any(routed is transport for transport in missed)
+            return any(routed is transport for transport in sent)
 
-        return False, reached
+        return ok, reached
 
     def _note_flags_sent(self, device, flags: int, *, can_wait: bool = True) -> None:
         """Mirror the flags of a colour message onto the device it went to.
@@ -293,7 +274,7 @@ class ControlService:
         recv3 = mac_last3_from_hex(target_device.addr)
         type_b = int(indicator_type) & 0xFF
         dur_b = int(duration_sec) & 0xFF
-        if not self._was_sent(transport.send_indicate(
+        if not self._send(lambda: transport.send_indicate(
             recv3=recv3,
             indicator_type=type_b,
             duration_sec=dur_b,
@@ -329,7 +310,7 @@ class ControlService:
             fallback=target_device,
         )
 
-        if not self._was_sent(transport.send_preset(
+        if not self._send(lambda: transport.send_preset(
             recv3=recv3,
             group_id=group_id,
             flags=flags_b,
@@ -490,7 +471,7 @@ class ControlService:
                 return False
             recv3 = mac_last3_from_hex(targetDevice.addr)
             group_b = int(targetDevice.number_in_node) & 0xFF
-            return self._was_sent(transport.send_offset(
+            return self._send(lambda: transport.send_offset(
                 recv3=recv3, group_id=group_b,
                 mode=mode, **mode_params,
             ), "sendOffset")
@@ -673,7 +654,7 @@ class ControlService:
                 return False
             recv3 = mac_last3_from_hex(targetDevice.addr)
             group_b = int(targetDevice.number_in_node) & 0xFF
-            if not self._was_sent(transport.send_control(
+            if not self._send(lambda: transport.send_control(
                 recv3=recv3,
                 group_id=group_b,
                 flags=flags,
