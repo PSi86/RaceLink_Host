@@ -318,23 +318,27 @@ class _BusyGateway(_FakeSerial):
         super().__init__()
         self._transport = transport
         self._airtime_s = airtime_s
-        self._busy_until = 0.0
+        self._busy = False
         self.log = []
 
     def _later(self, delay_s, type_byte, body):
-        threading.Timer(
-            delay_s, self._transport._handle_frame, args=(type_byte, body),
-        ).start()
+        threading.Timer(delay_s, self._report, args=(type_byte, body)).start()
+
+    def _report(self, type_byte, body):
+        # Free from the moment it says so. A clock of its own could disagree
+        # with the timer by a fraction of a millisecond.
+        if type_byte == EV_TX_DONE:
+            self._busy = False
+        self._transport._handle_frame(type_byte, body)
 
     def write(self, data):
         super().write(data)
-        now = time.monotonic()
-        refused = now < self._busy_until
+        refused = self._busy
         self.log.append((data[3:6].hex(), "refused" if refused else "sent"))
         if refused:
             self._later(0.002, EV_TX_REJECTED, bytes([data[2], TX_REJECT_TXPENDING]))
             return
-        self._busy_until = now + self._airtime_s
+        self._busy = True
         self._later(self._airtime_s, EV_TX_DONE, bytes([0x01]))
 
 
