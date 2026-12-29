@@ -180,6 +180,20 @@ class ProgressTests(StableGroupNumbers):
         self.assertEqual((result["updated"], result["retried"]), (2, 1))
         self.assertEqual(self.status_waits()[-2:], [(2, 2, True, False), (2, 2, False, True)])
 
+    def test_status_of_many_silent_devices_keeps_the_answers(self):
+        """The result was dropped when asking the missing ones took longer than
+        the limit for a stuck thread: "0 online", while the gateway was still
+        asking."""
+        macs = [f"9070690001{i:02X}" for i in range(24)]
+        for mac in macs:
+            self.device(mac, 3)
+        radio = self.attach({m: 3 for m in macs[:4]})
+        result = self.run_task("/api/status")["result"]
+        asked = len(radio.sent)
+        self.assertEqual((result["updated"], result["retried"]), (4, 20))
+        self.assertEqual([self.host.getDeviceFromAddress(m).link_online for m in macs], [True] * 4 + [False] * 20)
+        self.assertEqual(len(radio.sent), asked)
+
     def test_status_of_a_selection_counts_its_devices(self):
         for mac in (NODE_1, NODE_2):
             self.device(mac, 3)

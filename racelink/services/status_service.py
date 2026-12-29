@@ -111,14 +111,15 @@ class StatusService:
         # registry buckets (see RX-concurrency audit in this commit's
         # plan file). Wall-clock ≈ 1 × airtime instead of N × airtime.
         #
-        # Fan-out timeout > COLLECT_MAX_CEILING_S so the outer join
-        # never races the inner send_and_match timeout — the inner
-        # ceiling owns the wait, the outer just caps the worst-case
-        # "thread stuck" scenario.
+        # The limit is only for a stuck thread. After the broadcast each
+        # missing device is asked on its own, and the result of a gateway
+        # that is still at it must not be dropped.
+        most_devices = max(len(self._devices_on_transport(t)) for t in transports)
+        per_device_s = self.gateway_service.compute_collect_max_timeout(1) + 0.5
         fanout_results = broadcast_fanout(
             transports,
             lambda t: self._get_status_broadcast_on_transport(t, group_filter, on_wait),
-            timeout_s=rf_timing.COLLECT_MAX_CEILING_S + 1.0,
+            timeout_s=rf_timing.COLLECT_MAX_CEILING_S + 1.0 + most_devices * per_device_s,
             label="get_status_broadcast",
         )
 
