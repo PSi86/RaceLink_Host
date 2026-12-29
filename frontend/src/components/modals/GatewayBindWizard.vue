@@ -65,6 +65,7 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog'
 import { Button } from '@/components/ui/button'
+import MissingDevices from '@/components/MissingDevices.vue'
 import TaskProgress from '@/components/TaskProgress.vue'
 import NewNetworkFields from '@/components/modals/NewNetworkFields.vue'
 import { useGatewayStore } from '@/stores/gateway'
@@ -93,12 +94,14 @@ const submitting = ref(false)
 // the main UI with a misleading "watch the task bar" hint. The
 // task-watcher below flips ``step`` to ``done`` / ``error`` on
 // completion; the operator then explicitly closes.
-type Step = 'choose' | 'migrating' | 'done' | 'error'
+type Step = 'choose' | 'migrating' | 'missing' | 'done' | 'error'
 const step = ref<Step>('choose')
 /** Captured at the moment ``state === 'done' | 'error'`` so the
  *  done-screen can survive the next task that comes through the
  *  same channel (status query, discover, …). */
 const migrationOutcome = ref<{ ok: boolean; message: string } | null>(null)
+/** Step ``missing``: devices that did not answer. Nothing has changed yet. */
+const missingMacs = ref<string[]>([])
 
 // We snapshot the record at "open" time so a mid-wizard SSE update
 // doesn't yank the rendered diff out from under the operator. The
@@ -521,7 +524,7 @@ async function submitConflict() {
   try {
     const res = await gateways.resolve(active.value.ident_mac, {
       action: mismatchChoice.value,
-      params: { token: active.value.token },
+      params: { token: active.value.token, stop_if_missing: true },
     })
     if (res.ok) {
       if (mismatchChoice.value === 'retune_gateway') {
@@ -570,11 +573,16 @@ watch(
     if (gateway.task.name !== 'rf_migration') return
     if (state === 'done') {
       const result = (gateway.task.result || {}) as Record<string, unknown>
+      if (result.stage === 'missing') {
+        missingMacs.value = (result.missing ?? []) as string[]
+        step.value = 'missing'
+        return
+      }
       const ok = result.ok !== false
       migrationOutcome.value = {
         ok,
         message: ok
-          ? 'Migration complete — gateway and devices are on the host\'s settings.'
+          ? `The gateway is on the host's settings. Devices: ${taskSummary(gateway.task) || 'done'}.`
           : `Migration finished with errors: ${taskSummary(gateway.task) || 'see task result'}`,
       }
       step.value = ok ? 'done' : 'error'
@@ -590,6 +598,20 @@ watch(
     }
   },
 )
+
+/** After the question about missing devices: once more, or without them. */
+async function migrateAgain(stopIfMissing: boolean) {
+  if (!active.value) return
+  step.value = 'migrating'
+  const res = await gateways.resolve(active.value.ident_mac, {
+    action: 'accept_host',
+    params: { stop_if_missing: stopIfMissing },
+  })
+  if (!res.ok) {
+    migrationOutcome.value = { ok: false, message: res.error || 'Migration failed to start.' }
+    step.value = 'error'
+  }
+}
 
 function closeMigration() {
   open.value = false
@@ -684,6 +706,7 @@ async function submitUnbound() {
     <DialogContent class="max-w-2xl">
       <DialogHeader>
         <DialogTitle v-if="step === 'migrating'">Migrating gateway and devices…</DialogTitle>
+        <DialogTitle v-else-if="step === 'missing'">Some devices do not answer</DialogTitle>
         <DialogTitle v-else-if="step === 'done'">Migration complete</DialogTitle>
         <DialogTitle v-else-if="step === 'error'">Migration failed</DialogTitle>
         <DialogTitle v-else-if="active?.state === 'conflict'">
@@ -694,6 +717,9 @@ async function submitUnbound() {
           Pushing the host's RF config to every bound device, then
           persist-switching the gateway. This dialog stays open with
           live progress.
+        </DialogDescription>
+        <DialogDescription v-else-if="step === 'missing'">
+          Switch them on and ask again, or go on without them.
         </DialogDescription>
         <DialogDescription v-else-if="step === 'done'">
           The gateway and every responding device are on the new RF
@@ -715,7 +741,7 @@ async function submitUnbound() {
       </DialogHeader>
 
       <!-- ====== MIGRATING / DONE / ERROR steps ====== -->
-      <div v-if="step === 'migrating' || step === 'done' || step === 'error'" class="text-sm">
+      <div v-if="step !== 'choose'" class="text-sm">
         <div class="rounded-md border border-border bg-card/60 p-3 text-xs">
           <div class="font-semibold">
             Gateway <span class="font-mono">{{ active?.ident_mac || '—' }}</span>
@@ -728,6 +754,15 @@ async function submitUnbound() {
         <div v-if="step === 'migrating'" class="mt-3 rounded-md border border-border p-3">
           <TaskProgress :names="['rf_migration']" />
         </div>
+
+        <MissingDevices
+          v-else-if="step === 'missing'"
+          class="mt-3"
+          :macs="missingMacs"
+          @cancel="closeMigration"
+          @again="migrateAgain(true)"
+          @others="migrateAgain(false)"
+        />
 
         <div
           v-else-if="step === 'done'"
@@ -1109,7 +1144,7 @@ async function submitUnbound() {
             Hide (migration continues)
           </Button>
         </template>
-        <template v-else>
+        <template v-else-if="step !== 'missing'">
           <Button type="button" @click="closeMigration">Close</Button>
         </template>
       </DialogFooter>

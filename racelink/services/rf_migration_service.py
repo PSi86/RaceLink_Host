@@ -11,18 +11,22 @@ Where Case B operates on the single attached gateway, this service:
     devices are never touched,
   * skips devices whose ``last_known_rf_config`` already matches
     the target (no churn for already-on-target nodes), except
-    online ones while the gateway is on other settings: they answer
-    on the gateway's channel, so the stored value must be stale,
+    those that answer while the gateway is on other settings: the
+    stored value must be stale then,
   * uses :meth:`GatewayService.set_node_rf_config(transport=...)` so
     Stage-3 Part-C's gateway_id-required matcher contract is
     satisfied without bouncing the operator-visible bind state.
 
 Phases (per the plan):
 
-  1. **Pre-check** — enumerate devices on the network; partition
-     into ``push`` (need migration), ``skipped_already_target``
-     (already on the right RF), and ``offline`` (host believes
-     them unreachable; the operator picks whether to proceed).
+  1. **Pre-check** — ask on the current channel who is there
+     (:func:`devices_on_channel`). What the host believes is not
+     enough: after its start it knows of no device whether it is
+     switched on, and would move the gateway alone. Partition into
+     ``push`` (need migration), ``skipped_already_target`` (already
+     on the right RF), and ``skipped_offline``. With
+     ``stop_if_missing`` the operator is asked before anything
+     changes when a device does not answer.
   2. **Phase 1 — Device migration** — per device, call
      ``set_node_rf_config(target)`` via the *current* gateway
      transport. Each device ACKs then reboots onto the new
@@ -59,6 +63,7 @@ Out of scope for Part E (Stage-3 follow-ups):
 from __future__ import annotations
 
 import logging
+from contextlib import nullcontext
 from typing import Iterable, Optional
 
 from ..domain.group_numbers import is_gap
@@ -67,6 +72,7 @@ from ..domain.network_boundary import (
     validate_network_kind_match,
 )
 from ..domain.rf_channels import refresh_channel_id
+from . import rf_timing
 from .wait_report import wait_for_restart
 
 logger = logging.getLogger(__name__)
@@ -77,10 +83,13 @@ logger = logging.getLogger(__name__)
 # safe upper bound.
 _REBOOT_WAIT_S = 4.0
 
-# How often to look for nodes that have not answered on the new channel. A
-# restarted node reacts to nothing but the discovery broadcast until it has a
-# group, so one lost packet would make it look lost (bench, 2026-12-28: 1 of 8).
-_SEARCH_ROUNDS = 3
+# After this many questions without a further answer the missing nodes are asked
+# one by one. A restarted node reacts to nothing but the broadcast until it has
+# a group, so one lost packet would make it look lost (bench, 2026-12-28: 1 of 8).
+_QUIET_ROUNDS = 2
+
+# Upper limit of these questions. The answers of a large fleet drown each other.
+_MAX_ROUNDS = 8
 
 
 # P_RfConfig wire-format fields. The migration engine only considers
@@ -123,47 +132,69 @@ def _rf_equal(a: Optional[dict], b: Optional[dict]) -> bool:
 
 
 def devices_on_channel(
-    controller, macs: Iterable[str], transport=None, *, on_wait=None, on_found=None,
+    controller, macs: Iterable[str], transport=None, *, passes=2,
+    first_answer_wait=None, on_wait=None, on_found=None,
 ) -> set[str]:
-    """Return those of ``macs`` that answer on the gateway's current channel.
+    """Ask who is on the gateway's current channel and return all that answer.
 
-    A restarted node has no group and answers a discovery for group 0. A node
-    that announced itself earlier already has its group back and ignores that
-    discovery; it is asked directly. Both are repeated while a node is missing.
-    The discovery also runs for an empty ``macs``: it brings back nodes that
-    waited on this channel.
+    The question goes to 255, so every node answers, whatever group it is in,
+    except one that has learned another gateway. It is repeated while a node of
+    ``macs`` is missing and others still turn up; then the missing ones are
+    asked one by one. ``passes``: how often to do all that. Restarted nodes need
+    a second one. Known nodes without a group are sent theirs at the end.
 
+    ``first_answer_wait``: see :meth:`DiscoveryService.discover_devices`.
     ``on_found``: called as ``(found, wanted)`` whenever the next question
     follows. ``on_wait``: see :mod:`racelink.services.wait_report`.
     """
-    missing = {str(m or "").strip().upper() for m in macs}
-    missing.discard("")
-    wanted = len(missing)
+    wanted = {str(m or "").strip().upper() for m in macs} - {""}
     heard: set[str] = set()
     # One gateway only: an answer through another one proves nothing.
     kwargs = {} if transport is None else {"transport": transport}
+    if first_answer_wait is not None:
+        kwargs["first_answer_wait"] = first_answer_wait
+    gateway_service = controller.gateway_service
 
     def next_question():
         if on_found is not None:
-            on_found(len(heard), wanted)
+            on_found(len(wanted & heard), len(wanted))
 
-    for _ in range(_SEARCH_ROUNDS):
-        next_question()
-        try:
-            reply = controller.discovery_service.discover_devices(group_filter=0, on_wait=on_wait, **kwargs)
-            heard |= missing & {str(m).strip().upper() for m in reply.get("responders") or ()}
-        except Exception:
-            logger.exception("devices_on_channel: discover_devices raised")
-        for mac in sorted(missing - heard):
+    def ask_all() -> None:
+        quiet = 0
+        for _ in range(_MAX_ROUNDS):
+            next_question()
+            further: set[str] = set()
+            try:
+                reply = controller.discovery_service.discover_devices(
+                    group_filter=255, on_wait=on_wait, **kwargs)
+                further = {str(m).strip().upper() for m in reply.get("responders") or ()} - heard
+            except Exception:
+                logger.exception("devices_on_channel: discover_devices raised")
+            heard.update(further)
+            quiet = 0 if further else quiet + 1
+            if wanted <= heard or quiet >= _QUIET_ROUNDS:
+                return
+
+    def ask_each() -> None:
+        for mac in sorted(wanted - heard):
             next_question()
             try:
-                if controller.gateway_service.query_node_rf_config(mac, attempts=1, on_wait=on_wait).get("ok"):
+                if gateway_service.query_node_rf_config(mac, attempts=1, on_wait=on_wait).get("ok"):
                     heard.add(mac)
             except Exception:
                 logger.exception("devices_on_channel: query_node_rf_config raised for %s", mac)
-        missing -= heard
-        if not missing:
-            break
+
+    # Without a gateway the search itself takes care of that.
+    hold = (nullcontext({}) if transport is None
+            else gateway_service.hold_group_restores(getattr(transport, "ident_mac", None)))
+    with hold as without_group:
+        for _ in range(passes):
+            ask_all()
+            ask_each()
+            if wanted <= heard:
+                break
+    for mac in without_group:
+        gateway_service.wait_for_auto_restore(mac, rf_timing.GROUP_RESTORE_WAIT_S)
     return heard
 
 
@@ -217,6 +248,7 @@ class RfMigrationService:
         target_rf_config: dict,
         *,
         force_offline: bool = False,
+        stop_if_missing: bool = False,
         progress_cb=None,
         on_wait=None,
     ) -> dict:
@@ -225,10 +257,14 @@ class RfMigrationService:
         TaskManager wrapper surfaces it through the SSE ``task``
         channel.
 
-        ``force_offline`` (default ``False``): skip devices whose
-        ``link_online`` flag is False. With ``True`` they're attempted
-        anyway — useful when the operator knows a device just took a
-        few seconds longer to come up after a previous migration.
+        ``force_offline`` (default ``False``): skip devices that do not
+        answer and did not count as online before. With ``True`` they're
+        attempted anyway — useful when the operator knows a device just
+        took a few seconds longer to come up after a previous migration.
+
+        ``stop_if_missing``: change nothing when a device of the network
+        does not answer. The result then has ``"stage": "missing"`` and
+        their MACs in ``"missing"``. They would stay on the old channel.
 
         ``progress_cb({"stage": ..., "index": int, "total": int,
         "mac": str?})`` is invoked at every phase boundary and once
@@ -299,7 +335,8 @@ class RfMigrationService:
         # Snapshot the device list once; later phases iterate this
         # list, not the live repo, so a concurrent ``device_repository``
         # mutation doesn't smuggle a foreign-network device into the
-        # push set mid-migration.
+        # push set mid-migration. Before the question who is there: it adds
+        # nodes nobody has assigned to this network, and those must not move.
         try:
             all_devices = list(self.controller.device_repository.list())
         except Exception:
@@ -311,7 +348,13 @@ class RfMigrationService:
             if str(getattr(d, "network_id", "") or "") == str(network_id)
         ]
 
+        macs = {str(getattr(d, "addr", "") or "").upper() for d in network_devices} - {""}
+        # Not counted in ``total``: how many steps follow is only known then.
+        self._emit_progress(progress_cb, stage="pre-check", index=0, total=0)
+        here = self._ready_to_move(network_devices, macs, transport, progress_cb, on_wait)
+
         push_set: list = []
+        missing: list[str] = []
         skipped_already_target: list[str] = []
         skipped_offline: list[str] = []
         gateway_on_target = _rf_equal(self._gateway_rf_config(ident_mac), target)
@@ -319,18 +362,22 @@ class RfMigrationService:
             mac = str(getattr(dev, "addr", "") or "").upper()
             if not mac:
                 continue
-            online = bool(getattr(dev, "link_online", False))
-            # An online device answers on the gateway's channel. While that is
+            answers = mac in here
+            # An answering device is on the gateway's channel. While that is
             # not the target, a stored value that says so is stale, and
             # skipping the device would leave it behind.
-            if (gateway_on_target or not online) and _rf_equal(
+            if (gateway_on_target or not answers) and _rf_equal(
                 getattr(dev, "last_known_rf_config", None), target
             ):
                 skipped_already_target.append(mac)
                 continue
-            if not force_offline and not online:
-                skipped_offline.append(mac)
-                continue
+            if not answers:
+                missing.append(mac)
+                believed_online = bool(getattr(dev, "link_online", False))
+                self._mark_offline_quietly(mac, reason="No answer before the channel change")
+                if not force_offline and not believed_online:
+                    skipped_offline.append(mac)
+                    continue
             push_set.append(dev)
 
         result: dict = {
@@ -338,6 +385,7 @@ class RfMigrationService:
             "network_id": str(network_id),
             "ident_mac": ident_mac,
             "stage": "pre-check",
+            "missing": missing,
             "per_device": [],
             "stranded": [],
             "summary": {
@@ -350,6 +398,9 @@ class RfMigrationService:
                 "verified": [],
             },
         }
+        if missing and stop_if_missing:
+            result["stage"] = "missing"
+            return result
         self._emit_progress(
             progress_cb, stage="pre-check",
             index=0, total=3 + len(push_set),
@@ -439,6 +490,12 @@ class RfMigrationService:
             ),
         )
 
+        for dev in network_devices:
+            if str(getattr(dev, "addr", "") or "").upper() in heard:
+                # So the next migration knows it's already on target.
+                dev.last_known_rf_config = dict(target)
+            else:
+                self._mark_offline_quietly(dev.addr, reason="No answer after the channel change")
         verified: list[str] = []
         for entry in result["per_device"]:
             mac = entry["mac"]
@@ -446,20 +503,6 @@ class RfMigrationService:
                 count_as_moved(entry, result["summary"])
                 entry["status"] = "verified"
                 verified.append(mac)
-                # Update the device's last_known_rf_config so the next
-                # migration knows it's already on target.
-                dev = self.controller.getDeviceFromAddress(mac)
-                if dev is not None:
-                    try:
-                        dev.last_known_rf_config = dict(target)
-                    except Exception:
-                        # swallow-ok: read-only fake / older device
-                        # record — non-critical to the migration's
-                        # success.
-                        logger.debug(
-                            "RfMigrationService: could not stamp last_known_rf_config on %s",
-                            mac, exc_info=True,
-                        )
             elif entry["status"] == "pushed":
                 entry["status"] = "stranded"
                 result["stranded"].append(mac)
@@ -992,6 +1035,30 @@ class RfMigrationService:
                 )
 
     # ---- internals ----------------------------------------------------
+
+    def _ready_to_move(self, devices, macs, transport, progress_cb, on_wait) -> set[str]:
+        """Return who answers through ``transport``, ready to take new settings.
+
+        A node that has restarted accepts nothing but a search and a group. Known
+        ones get their group in :func:`devices_on_channel`; one that belongs to
+        no group is told so here, which makes it listen just the same.
+        """
+        here = devices_on_channel(
+            self.controller, macs, transport, passes=1,
+            first_answer_wait=getattr(self.controller, "_first_answer_wait_s", None),
+            on_wait=on_wait,
+            on_found=lambda found, wanted: self._emit_progress(
+                progress_cb, stage="pre-check", index=0, total=0, found=found, wanted=wanted,
+            ),
+        )
+        for dev in devices:
+            # A group of another host is left alone. Its node listens anyway.
+            if str(dev.addr or "").upper() in here and not dev.groupId and dev.foreign_group is None:
+                try:
+                    self.controller.setNodeGroupId(dev, forceSet=True, wait_for_ack=True)
+                except Exception:
+                    logger.exception("RfMigrationService: SET_GROUP raised for %s", dev.addr)
+        return here
 
     def _gateway_rf_config(self, ident_mac: Optional[str]) -> Optional[dict]:
         """Return the settings the gateway last reported, None if unknown."""

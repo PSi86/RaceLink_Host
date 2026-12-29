@@ -149,6 +149,25 @@ class StatusService:
             "retried_responders": aggregated_retried_responders,
         }
 
+    def refresh_network(self, transport) -> set[str]:
+        """Find out which nodes of one network are switched on.
+
+        For a moment when the host cannot know: after its start, and after a
+        configuration was loaded. One question is not enough then. Nobody
+        counts as online yet, so :meth:`get_status` would not ask a node again
+        whose answer was lost.
+        """
+        heard: set[str] = set()
+        for _ in range(rf_timing.SEARCH_MAX_ROUNDS):
+            expected = len(self._devices_on_transport(transport))
+            if len(heard) >= expected:
+                break
+            answered = self._get_status_broadcast_on_transport(transport, 255)["responders"]
+            if answered <= heard:
+                break
+            heard |= answered
+        return heard
+
     # ---- per-transport broadcast -----------------------------------
 
     def _devices_on_transport(self, transport) -> list:

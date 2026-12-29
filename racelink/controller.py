@@ -239,7 +239,7 @@ class RaceLink_Host:
         self.fade_service = FadeService(self)
         self.onboarding_service = OnboardingService(self)
         self.group_restore_service = GroupRestoreService(
-            self, self.discovery_service, self.gateway_service,
+            self, self.discovery_service, self.gateway_service, self.status_service,
         )
         self.group_change_gate = GroupChangeGate()
         # Stage 3 Part D: gateway bind-state machine. Wired up here so

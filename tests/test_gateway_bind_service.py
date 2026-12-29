@@ -84,7 +84,7 @@ class _FakeTransport:
 class _FakeTaskManager:
     """Mirrors the subset of ``racelink.web.tasks.TaskManager`` that
     ``_action_accept_host`` touches: ``is_running``, ``start``,
-    ``update``. Tracks every call so tests can assert ordering."""
+    ``step``. Tracks every call so tests can assert ordering."""
 
     def __init__(self, *, start_returns_none=False):
         self.start_calls: list[dict] = []
@@ -114,6 +114,12 @@ class _FakeTaskManager:
     def update(self, **updates):
         self.update_calls.append(dict(updates))
 
+    def step(self, meta):
+        self.update(meta=meta)
+
+    def wait_reporter(self):
+        return lambda _transport, _state: None
+
     def force_busy(self):
         self._running = True
 
@@ -123,16 +129,18 @@ class _FakeRfMigrationService:
 
     def __init__(self):
         self.calls: list[dict] = []
+        self.stage = "done"
 
     def migrate_network_to(self, *, network_id, target_rf_config, progress_cb=None,
-                           force_offline=False):
+                           on_wait=None, force_offline=False, stop_if_missing=False):
         self.calls.append({
             "network_id": network_id,
             "target_rf_config": dict(target_rf_config),
             "progress_cb": progress_cb,
             "force_offline": force_offline,
+            "stop_if_missing": stop_if_missing,
         })
-        return {"ok": True, "summary": {}}
+        return {"ok": True, "stage": self.stage, "summary": {}}
 
 
 class _FakeDevice:
@@ -371,6 +379,27 @@ class CaseBKnownGatewayConflictTests(unittest.TestCase):
         self.assertEqual(migration.calls[0]["network_id"], net.id)
         self.assertEqual(migration.calls[0]["target_rf_config"], _HOST_CFG)
         self.assertTrue(callable(migration.calls[0]["progress_cb"]))
+
+    def test_accept_host_that_stops_for_missing_devices_can_be_repeated(self):
+        """The gateway still has its old settings, so nothing is pending."""
+        tasks, migration = _FakeTaskManager(), _FakeRfMigrationService()
+        ctrl = _FakeController(task_manager=tasks, rf_migration_service=migration)
+        _ctrl, _gw, svc, broadcasts, _persists = _make_service(
+            ctrl=ctrl, gw=_FakeGatewayService(configs={"GW-A": _GATEWAY_CFG_DIVERGE}),
+        )
+        net = RL_Network(name="Track A", gateway_mac="GW-A", rf_config=dict(_HOST_CFG))
+        ctrl.network_repository.append(net)
+        ctrl._transports.append(_FakeTransport("GW-A", network_id=net.id))
+        svc.evaluate(ctrl._transports[0])
+        for stop, stage, pending in ((True, "missing", False), (False, "done", True)):
+            migration.stage = stage
+            self.assertTrue(svc.resolve("GW-A", "accept_host", {"stop_if_missing": stop})["ok"])
+            before = len(broadcasts)
+            tasks.start_calls[-1]["target_fn"]()
+            tasks._running = False
+            self.assertEqual(migration.calls[-1]["stop_if_missing"], stop)
+            self.assertEqual(svc.get("GW-A").migration_pending, pending)
+            self.assertEqual(len(broadcasts) - before, 0 if pending else 1)
 
     def test_resolve_accept_host_refuses_when_task_manager_busy(self):
         tasks = _FakeTaskManager()

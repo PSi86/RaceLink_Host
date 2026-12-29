@@ -123,6 +123,7 @@ export function taskSummary(task: TaskSnapshot): string | undefined {
     case 'migrate_groups_to_network':
     case 'onboarding_case_b': {
       if (r.error) return String(r.error)
+      if (r.stage === 'missing') return `nothing changed, ${count(r.missing)} did not answer`
       const devices = (r.per_device ?? []) as Array<{ mac: string; status: string }>
       const having = (...states: string[]) => devices.filter((d) => states.includes(d.status)).map((d) => d.mac)
       const lost = new Set([...having('stranded', 'push_failed'), ...((r.stranded ?? []) as string[])])

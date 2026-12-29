@@ -277,4 +277,9 @@ class ConfigBackupService:
         # Re-save so a payload that the migration chain upgraded is stored
         # in its migrated form, and so persistence listeners fire.
         ctrl.save_to_db({}, scopes={state_scope.FULL})
+        # The devices are other objects now: nobody knows which are switched on,
+        # and the nodes may be in other groups.
+        restore = getattr(ctrl, "group_restore_service", None)
+        if restore is not None and ctrl.device_repository.list():
+            restore.request_all()
         logger.info("RaceLink: state swapped (%s)", why)

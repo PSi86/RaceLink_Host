@@ -96,6 +96,8 @@ describe('taskSummary', () => {
     })).toBe('1 changed, 1 offline')
     expect(summary('onboarding_case_b', { per_device: [{ mac: 'A', status: 'pushed' }], stranded: ['Z'], summary: {} }))
       .toBe('1 changed, 1 not found with the new settings')
+    expect(summary('rf_migration', { stage: 'missing', missing: ['A', 'B'], per_device: [], stranded: [], summary: {} }))
+      .toBe('nothing changed, 2 did not answer')
     expect(summary('rf_migration', { error: 'gateway refused', per_device: [], stranded: [] })).toBe('gateway refused')
   })
 })

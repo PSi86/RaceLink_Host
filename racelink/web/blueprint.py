@@ -258,6 +258,9 @@ def create_racelink_web_blueprint(
             bind_service.attach_broadcast(sse.broadcast)
         except Exception:
             logger.exception("gateway_bind_service.attach_broadcast raised")
+    group_restore = getattr(runtime.rl_instance, "group_restore_service", None)
+    if group_restore is not None:
+        group_restore.attach_broadcast(sse.broadcast)
     # Round 3: same wiring for the missing-transport tracker so the
     # gateway_missing SSE event fans out to the WebUI.
     missing_tracker = getattr(runtime.rl_instance, "missing_transport_tracker", None)

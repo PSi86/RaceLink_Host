@@ -1043,7 +1043,11 @@ def register_api_routes(bp, ctx):
         """Stage 3 Part E: kick off the RF-migration task for one
         network.
 
-        Body: ``{target_rf_config: {...}, force_offline?: bool}``.
+        Body: ``{target_rf_config: {...}, force_offline?: bool,
+        stop_if_missing?: bool}``. The task first asks which devices are
+        there. With ``stop_if_missing`` it changes nothing if one does not
+        answer: its result has ``stage: "missing"`` and their MACs in
+        ``missing``.
         Returns ``{ok, task}`` immediately; live progress streams on
         the existing SSE ``task`` channel. The migration engine
         re-evaluates the bind service when done so the WebUI's
@@ -1076,6 +1080,7 @@ def register_api_routes(bp, ctx):
                 network_id=network_id,
                 target_rf_config=target,
                 force_offline=force_offline,
+                stop_if_missing=bool(body.get("stop_if_missing", False)),
                 progress_cb=_progress,
                 on_wait=ctx.tasks.wait_reporter(),
             )

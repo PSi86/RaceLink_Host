@@ -32,21 +32,25 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog'
 import { Button } from '@/components/ui/button'
+import MissingDevices from '@/components/MissingDevices.vue'
 import TaskProgress from '@/components/TaskProgress.vue'
 import NetworkKindIcon from '@/components/NetworkKindIcon.vue'
 import { apiDelete, apiGet, apiPost, apiPut } from '@/api/client'
 import { channelNumber, networkUpdateBody } from '@/lib/networkUpdate'
 import { useConfirm } from '@/composables/useConfirm'
+import { taskEnd } from '@/composables/useTaskEnd'
+import { useGatewayStore } from '@/stores/gateway'
 import { useGatewaysStore } from '@/stores/gateways'
 import { useNetworksStore } from '@/stores/networks'
 import { useToast } from '@/composables/useToast'
-import type { Channel, NetworkSummary, RfConfig } from '@/api/types'
+import type { Channel, NetworkSummary, RfConfig, TaskSnapshot } from '@/api/types'
 
 const props = defineProps<{ open: boolean }>()
 const emit = defineEmits<{ (e: 'update:open', value: boolean): void }>()
 
 const networks = useNetworksStore()
 const gateways = useGatewaysStore()
+const gateway = useGatewayStore()
 const toast = useToast()
 const confirm = useConfirm()
 
@@ -205,6 +209,32 @@ function rfConfigEqual(
   return true
 }
 
+/** Devices that did not answer before a channel change. The gateway and the
+ *  others still have the old settings, and the operator decides. */
+const unanswered = ref<{ networkId: string; rfConfig: Record<string, unknown>; macs: string[] } | null>(null)
+watch(() => [props.open, selectedId.value], () => { unanswered.value = null })
+
+async function migrate(networkId: string, rfConfig: Record<string, unknown>, stopIfMissing: boolean) {
+  unanswered.value = null
+  const before = gateway.task.id
+  const res = (await apiPost(
+    `/api/networks/${encodeURIComponent(networkId)}/migrate`,
+    { target_rf_config: rfConfig, stop_if_missing: stopIfMissing },
+  )) as { ok?: boolean; busy?: boolean; error?: string; task?: TaskSnapshot }
+  if (res?.busy) {
+    toast.error('Host is busy with another task — try again in a moment.')
+    return
+  }
+  if (!res?.ok || !res.task) {
+    toast.error(`Migration failed to start: ${res?.error || 'unknown'}`)
+    return
+  }
+  const result = (await taskEnd(res.task, before))?.result as { stage?: string; missing?: string[] } | null | undefined
+  if (result?.stage === 'missing' && selectedId.value === networkId) {
+    unanswered.value = { networkId, rfConfig, macs: result.missing ?? [] }
+  }
+}
+
 async function onSave() {
   if (!selectedNetwork.value || !canSave.value) return
   const targetId = selectedNetwork.value.id
@@ -280,19 +310,7 @@ async function onSave() {
       },
     )
     if (!proceed) return
-    const migrateRes = (await apiPost(
-      `/api/networks/${encodeURIComponent(targetId)}/migrate`,
-      { target_rf_config: intended },
-    )) as { ok?: boolean; busy?: boolean; error?: string }
-    if (migrateRes?.busy) {
-      toast.error('Host is busy with another task — try again in a moment.')
-      return
-    }
-    if (!migrateRes?.ok) {
-      toast.error(`Migration failed to start: ${migrateRes?.error || 'unknown'}`)
-      return
-    }
-    toast.show('Migration started.')
+    void migrate(targetId, intended, true)
   } finally {
     submitting.value = false
   }
@@ -1036,6 +1054,13 @@ function close() {
       </div>
 
       <TaskProgress :names="['rf_migration', 'clear_master_persist']" />
+      <MissingDevices
+        v-if="unanswered"
+        :macs="unanswered.macs"
+        @cancel="unanswered = null"
+        @again="migrate(unanswered.networkId, unanswered.rfConfig, true)"
+        @others="migrate(unanswered.networkId, unanswered.rfConfig, false)"
+      />
 
       <DialogFooter>
         <Button variant="ghost" type="button" @click="close">Close</Button>

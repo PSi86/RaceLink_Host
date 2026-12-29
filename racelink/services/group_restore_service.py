@@ -1,4 +1,5 @@
-"""Give nodes their group back when a network becomes reachable.
+"""Give nodes their group back when a network becomes reachable, and find out
+which nodes are switched on.
 
 A node does not keep its group over a restart. It announces itself about one
 second and about four seconds after it is switched on, and the host answers
@@ -10,6 +11,11 @@ This service closes that gap. Each time a gateway or an Ethernet network
 becomes ready it asks that network for nodes without a group. The answers go
 the usual way: :meth:`GatewayService.hold_group_restores` collects the known
 ones and sends each its stored group.
+
+Then it asks all known nodes of the network for their status. A node that has
+kept its group has not said anything so far, and as long as the host does not
+know that it is there, it would not repeat a message for it and skip it in a
+channel change.
 
 Asking changes nothing on a node. A node learns its gateway from ``SET_GROUP``,
 not from ``OPC_DEVICES``, and a node that has learned another gateway does not
@@ -46,10 +52,12 @@ RESTORE_WAIT_S = 10.0
 
 
 class GroupRestoreService:
-    def __init__(self, controller, discovery_service, gateway_service):
+    def __init__(self, controller, discovery_service, gateway_service, status_service):
         self.controller = controller
         self.discovery_service = discovery_service
         self.gateway_service = gateway_service
+        self.status_service = status_service
+        self._broadcast = None
         self._lock = threading.Lock()
         self._started = False
         self._stop = threading.Event()
@@ -64,6 +72,15 @@ class GroupRestoreService:
 
     def stop(self) -> None:
         self._stop.set()
+
+    def attach_broadcast(self, broadcast) -> None:
+        """``broadcast(topic, payload)`` tells the page that devices have changed."""
+        self._broadcast = broadcast
+
+    def request_all(self) -> None:
+        """Ask every network, after another configuration was loaded."""
+        for transport in list(getattr(self.controller, "transports", None) or ()):
+            self.request(transport)
 
     def request(self, transport) -> None:
         """Ask the network behind ``transport`` in the background.
@@ -102,6 +119,7 @@ class GroupRestoreService:
         while True:
             try:
                 self.restore(transport)
+                self._refresh_status(transport)
             except Exception:
                 logger.exception("RaceLink: group restore failed on %s", ident)
             with self._lock:
@@ -110,6 +128,13 @@ class GroupRestoreService:
                     self._running.pop(ident, None)
                     return
                 self._running[ident] = None
+
+    def _refresh_status(self, transport) -> None:
+        if not self._wait_until_free(transport):
+            return
+        self.status_service.refresh_network(transport)
+        if self._broadcast is not None:
+            self._broadcast("refresh", {"what": ["devices"]})
 
     def restore(self, transport) -> set[str]:
         """Ask one network until no further known node answers. Returns the

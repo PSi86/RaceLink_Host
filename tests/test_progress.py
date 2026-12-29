@@ -203,13 +203,16 @@ class ProgressTests(StableGroupNumbers):
 
     # ---- channel change --------------------------------------------------
 
-    def migrate(self):
+    def migrate(self, radio):
+        def gateway_changes(*_a, **_kw):
+            radio.lose_answers = 1
+            return {"ok": True}
+
         self.host.gateway_bind_service.get(GW_A).rf_config_actual = dict(self.net_a.rf_config)
         route = self.bp.routes[("/api/networks/<network_id>/migrate", ("POST",))]
         self.api.request.get_json = lambda silent=True: {"target_rf_config": _NEW_CFG}
         with mock.patch.object(rf_migration_service, "_REBOOT_WAIT_S", 0.15), \
-                mock.patch.object(self.host.gateway_service, "set_gateway_rf_config",
-                                  lambda *_a, **_kw: {"ok": True}):
+                mock.patch.object(self.host.gateway_service, "set_gateway_rf_config", gateway_changes):
             self.assertTrue(route("net-a")["ok"])
             return self.finished()
 
@@ -219,12 +222,13 @@ class ProgressTests(StableGroupNumbers):
         radio = self.attach({NODE_1: 0, NODE_2: 0})
         radio.lose_answers = 1
         start = time.monotonic()
-        self.migrate()
+        self.migrate(radio)
         self.assertGreater(time.monotonic() - start, 0.15)
         steps = [(m, w) for m, w in self.steps_of() if "index" in m]
         self.assertEqual(
             [(m["stage"], m["index"], m["total"], m.get("found"), m.get("wanted")) for m, _ in steps],
-            [("pre-check", 0, 5, None, None),
+            [("pre-check", 0, 0, None, None), ("pre-check", 0, 0, 0, 2), ("pre-check", 0, 0, 1, 2),
+             ("pre-check", 0, 5, None, None),
              ("device-migration", 1, 5, None, None), ("device-migration", 2, 5, None, None),
              ("gateway-migration", 3, 5, None, None), ("gateway-restart", 4, 5, None, None),
              ("verification", 5, 5, 0, 2), ("verification", 5, 5, 1, 2)],

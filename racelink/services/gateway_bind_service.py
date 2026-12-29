@@ -492,7 +492,7 @@ class GatewayBindService:
                 if action == "accept_gateway":
                     return self._action_accept_gateway(rec)
                 if action == "accept_host":
-                    return self._action_accept_host(rec)
+                    return self._action_accept_host(rec, params)
                 if action == "create_network":
                     return self._action_create_network(rec, params)
                 if action == "rebind":
@@ -737,14 +737,15 @@ class GatewayBindService:
         rec.conflict_fields = []
         rec.migration_pending = False
 
-    def _action_accept_host(self, rec: BindRecord) -> dict:
+    def _action_accept_host(self, rec: BindRecord, params: dict) -> dict:
         """Operator wants the host's persisted RF config to win — the
         gateway and every bound device need to migrate. Kicks off the
         Stage-3 Part-E migration engine through the controller's
         TaskManager and returns the task_id so the WebUI can stay open
         and watch progress on the ``task`` SSE channel. The migration
         runner's on-completion re-evaluate flips ``state`` from CONFLICT
-        to BOUND (mirrors the ``/api/networks/<id>/migrate`` route).
+        to BOUND (mirrors the ``/api/networks/<id>/migrate`` route, also
+        in ``params["stop_if_missing"]``).
         """
         if rec.state != BindState.CONFLICT:
             raise _BindActionError(
@@ -775,16 +776,23 @@ class GatewayBindService:
 
         def _progress(payload):
             try:
-                task_mgr.update(meta=dict(payload))
+                task_mgr.step(dict(payload))
             except Exception:
                 logger.debug("accept_host progress_cb raised", exc_info=True)
 
         def _runner():
-            return migration.migrate_network_to(
+            result = migration.migrate_network_to(
                 network_id=network_id,
                 target_rf_config=target_cfg,
+                stop_if_missing=bool(params.get("stop_if_missing", False)),
                 progress_cb=_progress,
+                on_wait=task_mgr.wait_reporter(),
             )
+            if result.get("stage") != "done" and rec.state == BindState.CONFLICT:
+                # The gateway still has its old settings.
+                rec.migration_pending = False
+                self._broadcast_event(self.EVENT_CONFLICT, rec)
+            return result
 
         task = task_mgr.start(
             "rf_migration", _runner,

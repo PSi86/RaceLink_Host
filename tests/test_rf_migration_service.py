@@ -25,6 +25,7 @@ Plus the cross-cutting contracts:
 
 from __future__ import annotations
 
+import contextlib
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -116,6 +117,9 @@ class _FakeGatewayService:
             return {"ok": True, "rf_config": {}}
         return {"ok": False, "error": "timeout"}
 
+    def hold_group_restores(self, _gateway_id=None):
+        return contextlib.nullcontext({})
+
     def set_gateway_rf_config(self, rf_config, *, persist=True, transport=None, timeout_s=1.0):
         self.gateway_calls.append({
             "rf_config": dict(rf_config),
@@ -126,12 +130,19 @@ class _FakeGatewayService:
 
 
 class _FakeDiscovery:
-    def __init__(self, responders):
+    """``responders`` answer after the gateway has changed, ``before`` until
+    then."""
+
+    def __init__(self, responders, before=(), gateway_changed=lambda: True):
         self._responders = set(str(m).upper() for m in (responders or []))
+        self._before = set(before)
+        self._gateway_changed = gateway_changed
         self.asked_gateways: list = []
         self.lost_packets = 0
 
     def discover_devices(self, *, group_filter=255, transport=None, on_wait=None):
+        if not self._gateway_changed():
+            return {"found": len(self._before), "responders": set(self._before), "assigned_group": None}
         self.asked_gateways.append(getattr(transport, "ident_mac", None))
         lost = len(self.asked_gateways) <= self.lost_packets
         return {"found": len(self._responders),
@@ -196,6 +207,9 @@ class _FakeController:
     def save_to_db(self, args, scopes=None):
         self.persisted_calls.append({"args": dict(args or {}), "scopes": scopes})
 
+    def setNodeGroupId(self, _dev, **_kw):
+        return True
+
 
 def _device(mac, *, network_id, link_online=True, last_known_rf_config=None):
     d = RL_Device(mac, dev_type=0, name=mac)
@@ -214,7 +228,11 @@ def _make_service(*, devices, transports=("GW-A",), node_results=None,
                      gateway_mac=transports[0], rf_config=dict(_OLD_CFG))
     gw = _FakeGatewayService(node_results=node_results, gateway_result=gateway_result,
                              reachable=reachable)
-    disc = _FakeDiscovery(responders if responders is not None else [d.addr for d in devices])
+    disc = _FakeDiscovery(
+        responders if responders is not None else [d.addr for d in devices],
+        before=[d.addr for d in devices if d.link_online],
+        gateway_changed=lambda: bool(gw.gateway_calls),
+    )
     ctrl = _FakeController(
         networks=[net], devices=devices,
         transports=[_FakeTransport(m) for m in transports],
@@ -420,13 +438,13 @@ class FourPhaseFlowTests(unittest.TestCase):
         for d in devs:
             self.assertEqual(d.last_known_rf_config, _NEW_CFG)
         # Only the network's own gateway can prove the new channel.
-        self.assertEqual(disc.asked_gateways, ["GW-A"])
+        self.assertEqual(set(disc.asked_gateways), {"GW-A"})
         self.assertEqual(gw.queried, ["AABBCC222222"])
 
     def test_a_lost_discovery_packet_is_repeated(self):
         # The node has no group yet, so it answers no direct question either.
         dev = _device("AABBCC111111", network_id="net-a")
-        for lost, found in ((1, True), (2, True), (3, False)):
+        for lost, found in ((1, True), (2, True), (3, True), (4, False)):
             with self.subTest(lost=lost):
                 _ctrl, _gw, disc, _bind, svc, _net = _make_service(
                     devices=[dev], responders=["AABBCC111111"],
@@ -435,7 +453,7 @@ class FourPhaseFlowTests(unittest.TestCase):
                 with _no_sleep():
                     res = svc.migrate_network_to("net-a", _NEW_CFG)
                 self.assertEqual(res["stranded"], [] if found else ["AABBCC111111"])
-                self.assertEqual(len(disc.asked_gateways), min(lost + 1, 3))
+                self.assertEqual(len(disc.asked_gateways), min(lost + 1, 4))
 
     def test_node_that_has_its_group_back_is_not_stranded(self):
         dev = _device("AABBCC111111", network_id="net-a")
@@ -919,7 +937,7 @@ class MigrateDevicesToTests(unittest.TestCase):
         self.assertEqual(res["stranded"], [])
         self.assertEqual(res["summary"]["pushed_ok"], 1)
         # Asked through the target gateway only.
-        self.assertEqual(ctrl.discovery_service.asked_gateways, ["GW-B"])
+        self.assertEqual(set(ctrl.discovery_service.asked_gateways), {"GW-B"})
 
 
 class MigrateGroupsToTests(unittest.TestCase):
