@@ -35,6 +35,7 @@ from ..domain.group_numbers import (
     layout_revision,
     plan_delete,
     plan_layout,
+    reclaim_numbers,
 )
 from ..domain.indicators import DEFAULT_INDICATE_DURATION_SEC, IndicatorType
 from ..domain.network_boundary import (
@@ -49,6 +50,7 @@ from ..services.config_backup_service import ConfigBackupError
 from ..services import OTAWorkflowService, SpecialsService
 from ..services.group_change_gate import CHANGE_REFUSED
 from ..services.scene_cost_estimator import estimate_scene, lora_parameters
+from ..services.search_result import describe_answers, groups_before
 from ..services.scenes_service import (
     GROUP_ID_MAX,
     KIND_FADE,
@@ -363,6 +365,8 @@ def _prepare_discover_target(ctx, *, target_gid, new_group_name):
                 network_id=None,
             )
             created_gid = append_group(_group_list(ctx), group)
+            # Told when they answer next, if the search does not reach them.
+            reclaim_numbers(ctx.devices(), _group_list(ctx))
             ctx.log(f"RaceLink: Created group '{new_group_name}' (id={created_gid})")
         # A freshly-created group is the explicit destination for the
         # discovered devices and takes precedence over the "Add discovered
@@ -2036,28 +2040,14 @@ def register_api_routes(bp, ctx):
         except GroupLayoutError as ex:
             return jsonify({"ok": False, "error": str(ex)}), 400
 
-        # ``discoveryGroup`` is the *filter* used in the OPC_DEVICES wire
-        # body — independent of ``targetGroupId`` which is the
-        # add-discovered-devices-to group. See the broadcast ruleset for
-        # why discovery defaults to groupId=0 (newly-booted devices) and
-        # why "all groups" is a sweep, not a single packet:
-        # ../../docs/reference/broadcast-ruleset.md#designed-in-special-cases
-        # ../../docs/roadmap.md#group-agnostic-re-identification
+        # ``discoveryGroup`` says who answers the search, which is always one
+        # broadcast: 0 = devices without a group (the state after a restart),
+        # 1..254 = that group, 255 or "all" = every device, whatever number
+        # it has. Independent of ``targetGroupId``, the group the devices
+        # found are put in.
         raw_dgroup = body.get("discoveryGroup", None)
-        sweep_all = (str(raw_dgroup).lower() == "all") if raw_dgroup is not None else False
-        if sweep_all:
-            try:
-                known_groups = ctx.rl_instance.group_repository.list()
-                sweep_ids = sorted({
-                    int(getattr(g, "groupId", getattr(g, "id", -1)))
-                    for g in known_groups
-                    if 0 <= int(getattr(g, "groupId", getattr(g, "id", -1))) <= 254
-                })
-            except Exception:
-                # swallow-ok: missing/empty repo → degrade to default
-                # filter (0); the operator sees "0 found" in that case.
-                sweep_ids = []
-            discovery_filter = None  # signal: use the sweep path
+        if str(raw_dgroup).lower() == "all":
+            discovery_filter = 255
         else:
             try:
                 discovery_filter = (
@@ -2065,45 +2055,39 @@ def register_api_routes(bp, ctx):
                 )
             except (TypeError, ValueError):
                 discovery_filter = 0
-            if not 0 <= discovery_filter <= 254:
+            if not 0 <= discovery_filter <= 255:
                 discovery_filter = 0
-            sweep_ids = []
 
         def do_discover():
             add_to_group = -1
             if target_gid not in (None, 0, "0"):
                 add_to_group = int(target_gid)
-            if sweep_all and sweep_ids:
-                found = int(
-                    ctx.rl_instance.getDevicesInGroups(
-                        groupIds=sweep_ids, addToGroup=add_to_group,
-                    ) or 0
-                )
-            else:
-                # Default + per-group path: single OPC_DEVICES with the
-                # selected filter. ``discoveryGroup`` missing or invalid
-                # falls back to 0 (Unconfigured) — the historical default.
-                found = int(
-                    ctx.rl_instance.getDevices(
-                        groupFilter=(discovery_filter if discovery_filter is not None else 0),
-                        addToGroup=add_to_group,
-                    ) or 0
-                )
+            since = time.time()
+            before = groups_before(ctx.rl_instance)
+            result = ctx.rl_instance.searchDevices(
+                groupFilter=discovery_filter, addToGroup=add_to_group,
+            )
+            nodes = describe_answers(
+                ctx.rl_instance, before, result["answers"], since,
+            )
+            # The devices found for the first time, and the groups they are in.
+            scopes = {state_scope.DEVICES, state_scope.DEVICE_MEMBERSHIP}
+            _save_groups_quietly("discover", scopes=scopes)
+            _sse_refresh(ctx, scopes)
             return {
-                "found": found,
-                "createdGroupId": created_gid,
-                "targetGroupId": target_gid,
-                "discoveryGroup": "all" if sweep_all else discovery_filter,
+                "found": result["found"],
+                # For the status line, in place of the whole result.
+                "summary": f"{len(nodes)} device{'s' if len(nodes) != 1 else ''} answered",
+                "nodes": nodes,
+                **asked,
             }
 
-        task = ctx.tasks.start(
-            "discover", do_discover,
-            meta={
-                "createdGroupId": created_gid,
-                "targetGroupId": target_gid,
-                "discoveryGroup": "all" if sweep_all else discovery_filter,
-            },
-        )
+        asked = {
+            "createdGroupId": created_gid,
+            "targetGroupId": target_gid,
+            "discoveryGroup": "all" if discovery_filter == 255 else discovery_filter,
+        }
+        task = ctx.tasks.start("discover", do_discover, meta=dict(asked))
         if not task:
             return ctx.tasks.busy_response()
         return jsonify({"ok": True, "task": task})
@@ -2362,7 +2346,11 @@ def register_api_routes(bp, ctx):
                 gid = append_group(ctx.groups(), new_group)
             except GroupLayoutError as ex:
                 return jsonify({"ok": False, "error": str(ex)}), 400
+            affected = reclaim_numbers(ctx.devices(), ctx.groups())
             _save_groups_quietly("create")
+        for dev in affected:
+            if dev.link_online:
+                ctx.rl_instance.gateway_service.send_stored_group(dev)
         _sse_refresh(ctx, {state_scope.GROUPS})
         return jsonify({"ok": True, "id": gid})
 

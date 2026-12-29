@@ -42,6 +42,7 @@ class _Dev:
     def __init__(self, addr="AABBCCDDEEFF", group_id=7):
         self.addr = addr
         self.groupId = group_id
+        self.number_in_node = group_id
         self.flags = 0
         self.presetId = 0
         # ``effectId`` is the active WLED segment mode (set by

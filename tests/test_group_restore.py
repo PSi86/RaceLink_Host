@@ -305,10 +305,10 @@ class GroupRestoreTests(HostWithRadio):
         time.sleep(0.1)
         self.assertEqual(radio.set_groups(), [(NODE_1, 8)])
 
-    def test_sweep_counts_a_restored_node_once(self):
+    def test_search_in_all_groups_counts_a_restored_node_once(self):
         self.known(NODE_1, 5)
         radio = self.attached({NODE_1: 0})
-        self.assertEqual(self.host.getDevicesInGroups([0, 5]), 1)
+        self.assertEqual(self.host.getDevices(groupFilter=255), 1)
         self.assertTrue(wait_for(lambda: radio.nodes[NODE_1] == 5), radio.sent)
 
     def test_node_switched_on_during_a_search_is_not_forgotten(self):

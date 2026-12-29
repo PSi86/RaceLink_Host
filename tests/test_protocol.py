@@ -318,6 +318,7 @@ class ControlServiceTests(unittest.TestCase):
         class _Dev:
             addr = "AABBCCDDEEFF"
             groupId = 7
+            number_in_node = 7
 
         ctrl = _FakeController()
         svc = ControlService(ctrl, None)

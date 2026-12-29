@@ -423,8 +423,9 @@ class MissedChangeTests(StableGroupNumbers):
 
         radio.send_set_group = send_set_group
         dev.move_to_group(7)
+        dev.foreign_group = 40
         self.host.setNodeGroupId(dev)
-        self.assertEqual((dev.groupId, dev.group_pending), (8, True))
+        self.assertEqual((dev.groupId, dev.group_pending, dev.foreign_group), (8, True, None))
 
     def test_another_configuration(self):
         """Loading a backup: the nodes still have the numbers of before."""

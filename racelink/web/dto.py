@@ -33,6 +33,8 @@ def serialize_device(dev, *, battery_helper=None):
         "groupId": int(getattr(dev, "groupId", 0) or 0),
         # The node has not confirmed this number yet.
         "group_pending": bool(getattr(dev, "group_pending", False)),
+        # The number the node itself has, if no group here has it.
+        "foreign_group": getattr(dev, "foreign_group", None),
         "flags": int(getattr(dev, "flags", 0) or 0),
         "configByte": int(getattr(dev, "configByte", 0) or 0),
         "presetId": int(getattr(dev, "presetId", 0) or 0),

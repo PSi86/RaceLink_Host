@@ -232,6 +232,7 @@ class GroupCreateNetworkAgnosticTests(unittest.TestCase):
         ctx.group_repo = _GroupRepo()
         ctx.rl_grouplist = ctx.group_repo.items  # alias
         ctx.log = lambda *_a, **_kw: None
+        ctx.devices = lambda: []
         return ctx
 
     def test_prepare_discover_target_creates_network_agnostic_group(self):

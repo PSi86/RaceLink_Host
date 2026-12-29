@@ -317,7 +317,7 @@ class ControlService:
             return False
 
         recv3 = mac_last3_from_hex(target_device.addr)
-        group_id = int(target_device.groupId) & 0xFF
+        group_id = int(target_device.number_in_node) & 0xFF
         flags_b, preset_b, brightness_b = self._coerce_preset_values(
             flags,
             preset_id,
@@ -480,7 +480,7 @@ class ControlService:
             if transport is None:
                 return False
             recv3 = mac_last3_from_hex(targetDevice.addr)
-            group_b = int(getattr(targetDevice, "groupId", 0)) & 0xFF
+            group_b = int(targetDevice.number_in_node) & 0xFF
             return self._was_sent(transport.send_offset(
                 recv3=recv3, group_id=group_b,
                 mode=mode, **mode_params,
@@ -663,7 +663,7 @@ class ControlService:
             if transport is None:
                 return False
             recv3 = mac_last3_from_hex(targetDevice.addr)
-            group_b = int(getattr(targetDevice, "groupId", 0)) & 0xFF
+            group_b = int(targetDevice.number_in_node) & 0xFF
             if not self._was_sent(transport.send_control(
                 recv3=recv3,
                 group_id=group_b,

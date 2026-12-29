@@ -298,7 +298,9 @@ class StatusService:
         the matcher to that transport's ``ident_mac`` so the reply
         registry can't pick a foreign-network frame."""
         recv3 = mac_last3_from_hex(target_device.addr)
-        group_id = int(target_device.groupId) & 0xFF
+        # A node that has not confirmed its number still has another one and would
+        # ignore the question. 255 reaches it whatever its number is.
+        group_id = 255 if target_device.group_pending else int(target_device.number_in_node) & 0xFF
         unicast_target = bytes(recv3)
 
         routed_transport = None

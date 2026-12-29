@@ -21,7 +21,7 @@ from .flags import (
     build_flags_byte,
     flags_from_mapping,
 )
-from .group_numbers import group_exists
+from .group_numbers import group_exists, reclaim_numbers
 from .models import RL_Device, RL_DeviceGroup, RL_Network, default_device_name
 from .specials import (
     RL_PRESET_EDITOR_SCHEMA,
@@ -62,6 +62,7 @@ __all__ = [
     "get_special_keys_for_caps",
     "get_specials_config",
     "group_exists",
+    "reclaim_numbers",
     "is_wled_dev_type",
     "normalize_scopes",
     "rl_preset_select_options",

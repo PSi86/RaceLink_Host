@@ -1885,17 +1885,19 @@ class GatewayService:
                     # locks at once, to keep the no-deadlock guarantee.
                     with self._state_lock():
                         dev = self.controller.getDeviceFromAddress(mac12)
-                        is_known_device = dev is not None
                         if not dev:
                             dev_type = ev.get("caps", 0)
                             dev = create_device(addr=mac12, dev_type=int(dev_type or 0), name=default_device_name(mac12))
                             self.controller.device_repository.append(dev)
 
+                        inferred_nid = self._network_id_for_gateway_id(
+                            ev.get("gateway_id")
+                        )
                         dev.update_from_identify(
                             ev.get("version"),
                             ev.get("caps"),
-                            # A number without a group is no group to join.
-                            ev.get("groupId") if self._group_exists(ev.get("groupId")) else 0,
+                            ev.get("groupId")
+                            if self._may_join(dev, ev.get("groupId"), inferred_nid) else 0,
                             mac6,
                             ev.get("host_rssi"),
                             ev.get("host_snr"),
@@ -1914,9 +1916,6 @@ class GatewayService:
                         # writes the group the device reports on the wire, which
                         # would otherwise undo the group-drop a relocation has
                         # to perform.
-                        inferred_nid = self._network_id_for_gateway_id(
-                            ev.get("gateway_id")
-                        )
                         current_nid = str(getattr(dev, "network_id", "") or "")
                         if inferred_nid and str(inferred_nid) != current_nid:
                             if current_nid:
@@ -1968,7 +1967,6 @@ class GatewayService:
                     self._restore_known_device_group(
                         dev,
                         reported_group=ev.get("groupId"),
-                        is_known_device=is_known_device,
                         gateway_id=ev.get("gateway_id"),
                     )
 
@@ -2098,12 +2096,16 @@ class GatewayService:
         dev,
         *,
         reported_group,
-        is_known_device: bool,
         gateway_id: Optional[str] = None,
     ) -> None:
         """A node has said which group it is in. Send it the stored one if that
-        is another."""
-        if not is_known_device or not dev:
+        is another.
+
+        A number that no group has is left alone: the host cannot know what it
+        stands for. The host remembers it (``foreign_group``), so the device
+        list can show it and the node can still be addressed.
+        """
+        if not dev:
             return
 
         try:
@@ -2117,12 +2119,14 @@ class GatewayService:
                 dev.move_to_group(0)
             stored_group = int(dev.groupId) & 0xFF
             if stored_group == node_group:
-                dev.group_pending = False
+                dev.group_confirmed()
                 return
-            if stored_group == 0 and not dev.group_pending:
-                # The host knows no group for this node, and the node reports a
-                # number that is not in use. Nothing to correct.
-                return
+            if stored_group == 0:
+                dev.foreign_group = node_group
+                if not dev.group_pending and not self._group_exists(node_group):
+                    return
+            elif dev.foreign_group != node_group:
+                dev.foreign_group = None
             if node_group != 0:
                 dev.group_pending = True
             # else: it has just been switched on, the everyday case.
@@ -2130,6 +2134,30 @@ class GatewayService:
 
     def _group_exists(self, number) -> bool:
         return group_exists(self.controller.group_repository.list(), number)
+
+    def _may_join(self, dev, number, network_id) -> bool:
+        """May a node that brings ``number`` along be shown in that group?
+
+        Not when the group belongs to another network, and not when it is one
+        of the host's own ("All WLED Nodes"). Then the number only happens to
+        be the same, and the node is told that it is in no group: it would
+        react to messages that are not meant for it.
+        """
+        groups = self.controller.group_repository.list()
+        if not group_exists(groups, number):
+            return False
+        gid = int(number)
+        if gid == 0:
+            return True
+        if getattr(groups[gid], "static_group", 0):
+            return False
+        group_nid = str(getattr(groups[gid], "network_id", "") or "")
+        node_nid = str(network_id or getattr(dev, "network_id", "") or "")
+        return not (group_nid and node_nid and group_nid != node_nid)
+
+    def send_stored_group(self, dev) -> None:
+        """Send ``dev`` the group the host has stored for it, in the background."""
+        self._queue_group_restore(dev, None)
 
     def _queue_group_restore(self, dev, gateway_id: Optional[str]) -> None:
         """Send ``dev`` its stored group, now or when the search is over."""

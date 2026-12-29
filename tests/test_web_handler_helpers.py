@@ -90,6 +90,7 @@ def _fake_ctx(*, devices=None, group_repo=None, rl_grouplist=None):
     ctx = types.SimpleNamespace(
         rl_lock=threading.RLock(),
         rl_instance=_FakeRlInstance(devices),
+        devices=lambda: list(devices or []),
         RL_DeviceGroup=_Group,
         group_repo=group_repo,
         rl_grouplist=rl_grouplist,

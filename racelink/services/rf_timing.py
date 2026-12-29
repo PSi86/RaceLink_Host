@@ -77,6 +77,14 @@ TX queues. Mirrors the value ``send_stream`` already used.
 """
 
 
+GROUP_RESTORE_WAIT_S: float = 30.0
+"""How long to wait for groups that are being sent in the background.
+
+Each takes up to three attempts (4.7 s), and those for one gateway go out one
+after the other. A node that is not done by then is reported as not confirmed.
+"""
+
+
 # ---------------------------------------------------------------
 # Collect-style (broadcast / multi-reply windows)
 # ---------------------------------------------------------------

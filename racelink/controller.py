@@ -16,6 +16,7 @@ from racelink.domain import (
     build_specials_state,
     create_device,
     group_exists,
+    reclaim_numbers,
     state_scope,
 )
 from racelink.services import (
@@ -164,6 +165,9 @@ class RaceLink_Host:
         # runs outside the lock so we never block the RX thread on it.
         self._pending_config: dict = {}
         self._pending_config_lock = threading.Lock()
+        # One SET_GROUP at a time per device, see setNodeGroupId.
+        self._group_send_locks: dict[str, threading.Lock] = {}
+        self._group_send_locks_guard = threading.Lock()
         self._task_manager = None
         self._reconnect_in_progress = False
         self._last_reconnect_ts = 0.0
@@ -703,10 +707,7 @@ class RaceLink_Host:
             loaded_version,
         )
         loaded_devices = []
-        groups_before = {
-            dev.addr: (dev.groupId, dev.group_pending)
-            for dev in self.device_repository.list()
-        }
+        devices_before = {dev.addr: dev for dev in self.device_repository.list()}
 
         for device in config_list_devices:
             logger.debug(device)
@@ -767,11 +768,17 @@ class RaceLink_Host:
                 if isinstance(lkrf, dict):
                     dev_obj.last_known_rf_config = dict(lkrf)
                 dev_obj.group_pending = bool(device.get("group_pending", False))
-                before = groups_before.get(dev_obj.addr)
-                if before is not None and before != (dev_obj.groupId, False):
+                foreign = device.get("foreign_group")
+                if foreign and dev_obj.groupId == 0:
+                    dev_obj.foreign_group = int(foreign) & 0xFF
+                before = devices_before.get(dev_obj.addr)
+                if before is not None:
                     # Another configuration is being loaded, a backup for
-                    # example. The node still has the group it was in until now.
-                    dev_obj.group_pending = True
+                    # example. The node still has the number it had until now.
+                    if dev_obj.groupId == 0:
+                        dev_obj.foreign_group = before.foreign_group
+                    if before.group_pending or before.groupId != dev_obj.groupId:
+                        dev_obj.group_pending = True
                 loaded_devices.append(dev_obj)
             except Exception:
                 logger.exception("RL: failed to load device entry from DB: %r", device)
@@ -810,6 +817,7 @@ class RaceLink_Host:
                     group.static_group = 1
                     group.dev_type = 0
         self.group_repository.replace_all(loaded_groups)
+        reclaim_numbers(loaded_devices, loaded_groups)
 
         # Networks (Stage 2). The v1→v2 migration ensures at least the
         # default network is present; we hydrate every record into an
@@ -1746,6 +1754,21 @@ class RaceLink_Host:
         targetDevice: Optional[RL_Device] = None,
         addToGroup: int = -1,
     ) -> int:
+        """Search for devices. Returns how many have answered.
+
+        The search is a broadcast; ``groupFilter`` decides who answers it:
+        0 = devices without a group (the state after a restart), 1..254 =
+        that group, 255 = every device, whatever its group.
+        """
+        return int(self.searchDevices(groupFilter, targetDevice, addToGroup).get("found", 0) or 0)
+
+    def searchDevices(
+        self,
+        groupFilter: int = 255,
+        targetDevice: Optional[RL_Device] = None,
+        addToGroup: int = -1,
+    ) -> dict:
+        """:meth:`getDevices` with everything the search has found out."""
         result = self.discovery_service.discover_devices(
             group_filter=groupFilter,
             target_device=targetDevice,
@@ -1759,30 +1782,7 @@ class RaceLink_Host:
         else:
             msg = "Device Discovery finished with {} devices found.".format(found)
         self._notify(msg)
-        return found
-
-    def getDevicesInGroups(
-        self,
-        groupIds,
-        addToGroup: int = -1,
-    ) -> int:
-        """Sweep discovery over a list of group ids.
-
-        Used by the WebUI's "Discover in: All groups" selector — see
-        :meth:`DiscoveryService.discover_devices_in_groups`. Returns the
-        aggregated reply count.
-        """
-        result = self.discovery_service.discover_devices_in_groups(
-            group_ids=groupIds,
-            add_to_group=addToGroup,
-        )
-        found = int(result.get("found", 0) or 0)
-        if 0 < addToGroup < 255:
-            msg = "Device Discovery sweep finished with {} replies; added to GroupId: {}".format(found, addToGroup)
-        else:
-            msg = "Device Discovery sweep finished with {} replies.".format(found)
-        self._notify(msg)
-        return found
+        return result
 
     def getStatus(
         self,
@@ -1793,6 +1793,19 @@ class RaceLink_Host:
         return int(result.get("updated", 0) or 0)
 
     def setNodeGroupId(self, targetDevice: RL_Device, forceSet: bool = False, wait_for_ack: bool = True) -> bool:
+        """Send the device the group the host has stored for it.
+
+        One at a time per device: a repetition of the number before could
+        otherwise arrive after the new one, and the answer to one could be
+        taken for the answer to the other. The number is read when it is this
+        call's turn, so the last call always sends the current one.
+        """
+        with self._group_send_locks_guard:
+            turn = self._group_send_locks.setdefault(str(targetDevice.addr).upper(), threading.Lock())
+        with turn:
+            return self._send_group(targetDevice, wait_for_ack)
+
+    def _send_group(self, targetDevice: RL_Device, wait_for_ack: bool) -> bool:
         # Stage 2 Part 3: route the SET_GROUP through the transport that
         # owns this device's network. At N=1 ``transport_for_device``
         # falls back to the only attached transport — behaviour is
@@ -1866,9 +1879,11 @@ class RaceLink_Host:
                 ev.get("ack_status"),
                 ev.get("ack_of"),
             )
-        elif int(targetDevice.groupId) & 0xFF == group_id:
+        else:
+            targetDevice.foreign_group = None
             # Not when the device has been moved again while we were waiting.
-            targetDevice.group_pending = False
+            if int(targetDevice.groupId) & 0xFF == group_id:
+                targetDevice.group_confirmed()
         return ok
 
     def forceGroups(self, args=None, sanityCheck: bool = True) -> None:

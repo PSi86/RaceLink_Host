@@ -160,8 +160,25 @@ def plan_delete(groups: Sequence[Any], number: int) -> LayoutPlan:
     return plan_layout(groups, order, [number])
 
 
+def reclaim_numbers(devices: Iterable[Any], groups: Sequence[Any]) -> list:
+    """Take numbers that a group has now away from nodes that are not in it.
+
+    Such a node brought the number along when no group had it
+    (``RL_Device.foreign_group``). Left alone it would react to the new group
+    without being listed there. Returns the devices concerned, marked as not
+    told yet.
+    """
+    affected = []
+    for device in devices:
+        number = getattr(device, "foreign_group", None)
+        if number and device.groupId == 0 and group_exists(groups, number):
+            device.group_pending = True
+            affected.append(device)
+    return affected
+
+
 def apply_layout(groups: list, devices: Iterable[Any], plan: LayoutPlan) -> list:
-    """Make ``plan`` the current state. Returns the devices whose number changed.
+    """Make ``plan`` the current state. Returns the devices to be told a number.
 
     They are marked as not told yet (``group_pending``); sending the new number
     is up to the caller.
@@ -169,10 +186,12 @@ def apply_layout(groups: list, devices: Iterable[Any], plan: LayoutPlan) -> list
     affected = []
     before = list(groups)
     groups[:] = plan.groups
+    devices = list(devices)
     for device in devices:
         old = int(getattr(device, "groupId", 0) or 0)
         new = plan.mapping.get(old, old) if group_exists(before, old) else 0
         if new != old:
             device.move_to_group(new)
             affected.append(device)
+    affected += [d for d in reclaim_numbers(devices, groups) if d not in affected]
     return affected

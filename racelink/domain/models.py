@@ -54,6 +54,11 @@ class RL_Device:
         # sends the number again as soon as it hears from the node. Stored, so
         # that a restart of the host does not lose it.
         self.group_pending: bool = False
+        # The number the node itself has, if no group here has it. Such a node
+        # is in no group (``groupId`` 0) and is left alone: it was set up by
+        # another host, or this host has lost its groups. ``None`` for all
+        # other nodes. Stored, because the node keeps it until it restarts.
+        self.foreign_group: Optional[int] = None
         # Multi-network attributes (Stage 2). ``network_id`` is the
         # stable UUID of the RL_Network this device is bound to;
         # ``None`` means "no network assigned yet" (will land in the
@@ -107,9 +112,19 @@ class RL_Device:
     def move_to_group(self, group_id: int) -> None:
         """Put the device into another group. The node does not know yet."""
         gid = int(group_id) & 0xFF
-        if gid != self.groupId:
+        if gid != self.groupId or self.foreign_group is not None:
             self.group_pending = True
         self.groupId = gid
+
+    @property
+    def number_in_node(self) -> int:
+        """The number a message to this one node has to carry."""
+        return self.groupId if self.foreign_group is None else self.foreign_group
+
+    def group_confirmed(self) -> None:
+        """The node has said that it is in ``groupId``."""
+        self.group_pending = False
+        self.foreign_group = None
 
     def update_from_identify(self, version, dev_type, groupId, mac6_bytes, host_rssi=None, host_snr=None):
         self.version = int(version) if version is not None else self.version

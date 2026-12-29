@@ -14,14 +14,8 @@ Public API:
   is the historical wire fallback; the operator-facing default is
   ``group_filter=0`` (Unconfigured) and is set by the API caller —
   see ``docs/reference/broadcast-ruleset.md`` for the design rule.
-* :meth:`DiscoveryService.discover_devices_in_groups` — fan-out
-  helper that loops :meth:`discover_devices` once per group id and
-  merges responders. Used by the Web UI's "Discover in: All
-  groups" option to reach a fleet whose devices have been
-  re-flashed / moved between gateways and may sit in any of the
-  known groups. The future
-  [group-agnostic re-identification](../../docs/roadmap.md)
-  feature would replace the loop with a single packet.
+  The search is always a broadcast; the group number in it decides who
+  answers: 0 = devices without a group, 1..254 = that group, 255 = all.
 
 Threading: typically driven by the task manager from a worker
 thread (the operator clicks "Discover" → web route → task →
@@ -34,7 +28,6 @@ idle-timeout after the last late-comer goes quiet.
 from __future__ import annotations
 
 import logging
-from typing import Any, Iterable, List, Optional
 
 from ..transport import LP, mac_last3_from_hex
 from ..transport.broadcast_fanout import broadcast_fanout, resolve_broadcast_transports
@@ -113,7 +106,7 @@ class DiscoveryService:
 
         if not transports:
             logger.warning("getDevices: communicator not ready")
-            return {"found": 0, "responders": set(), "assigned_group": None}
+            return {"found": 0, "responders": set(), "answers": {}, "assigned_group": None}
 
         # Probe each transport. A 1-element list runs inline (byte-identical
         # to the pre-fan-out path); 2+ transports fan out in parallel daemon
@@ -121,10 +114,12 @@ class DiscoveryService:
         # N ×. The outer join budget sits just above the per-transport
         # matcher ceiling so the inner idle/max-timeout owns the wait.
         responders: set[str] = set()
+        answers: dict[str, int] = {}
         found = 0
         if len(transports) == 1:
             sub = self._discover_on_transport(transports[0], group_filter, target_device)
             responders |= set(sub.get("responders") or ())
+            answers.update(sub.get("answers") or {})
             found += int(sub.get("found") or 0)
         else:
             fanout_results = broadcast_fanout(
@@ -141,6 +136,7 @@ class DiscoveryService:
                     # responders rather than poisoning the merged result.
                     continue
                 responders |= set(sub.get("responders") or ())
+                answers.update(sub.get("answers") or {})
                 found += int(sub.get("found") or 0)
 
         assigned_group = None
@@ -164,13 +160,17 @@ class DiscoveryService:
                     assigned_group, exc_info=True,
                 )
 
-        return {"found": found, "responders": responders, "assigned_group": assigned_group}
+        return {
+            "found": found, "responders": responders, "answers": answers,
+            "assigned_group": assigned_group,
+        }
 
     def _discover_on_transport(self, transport, group_filter, target_device) -> dict:
         """Send one ``OPC_DEVICES`` on a single transport and collect the
         IDENTIFY_REPLYs that arrive through it.
 
-        Returns ``{"found": int, "responders": set[str]}``. The matcher is
+        Returns ``{"found": int, "responders": set[str], "answers": {mac:
+        reported group}}``. The matcher is
         scoped to the transport's ``ident_mac`` so, under the multi-transport
         fan-out, each transport only counts the replies that came back on its
         own radio (the per-``gateway_id`` registry bucket).
@@ -182,7 +182,7 @@ class DiscoveryService:
             group_id = int(group_filter) & 0xFF
         else:
             recv3 = mac_last3_from_hex(target_device.addr)
-            group_id = int(target_device.groupId) & 0xFF
+            group_id = int(target_device.number_in_node) & 0xFF
 
         logger.debug(
             "GET_DEVICES -> recv3=%s group=%d flags=%d gw=%s",
@@ -216,64 +216,13 @@ class DiscoveryService:
             transport=transport,
         )
 
-        responders: set[str] = set()
+        answers: dict[str, int] = {}
         for ev in replies:
             mac6 = ev.get("mac6")
             if isinstance(mac6, (bytes, bytearray)) and len(mac6) == 6:
-                responders.add(bytes(mac6).hex().upper())
-                continue
-            sender_hex = self.controller._to_hex_str(ev.get("sender3"))
-            if sender_hex:
-                responders.add(sender_hex.upper())
-        return {"found": len(replies), "responders": responders}
-
-    def discover_devices_in_groups(
-        self,
-        *,
-        group_ids: Iterable[int],
-        add_to_group: int = -1,
-    ) -> dict:
-        """Sweep discovery across multiple group filters.
-
-        Calls :meth:`discover_devices` once per id in ``group_ids``,
-        merges the responder sets, and returns the aggregated result.
-        Sequential (one OPC_DEVICES + RX window per id) — matches the
-        operator-initiated cadence of the discovery dialog. The future
-        [group-agnostic re-identification](../../docs/roadmap.md)
-        feature replaces this with a single packet.
-
-        Returns the same shape as :meth:`discover_devices`: ``{"found":
-        <total replies across all groups>, "responders": <merged
-        set>, "assigned_group": <add_to_group if applied else None>}``.
-        """
-        # Held over the whole sweep: a node that got its group back in between
-        # would answer again in its group and be counted twice.
-        with self.gateway_service.hold_group_restores():
-            return self._sweep(group_ids, add_to_group)
-
-    def _sweep(self, group_ids: Iterable[int], add_to_group: int) -> dict:
-        merged_responders: set = set()
-        total_found = 0
-        last_assigned: Optional[int] = None
-        for gid in group_ids:
-            try:
-                gid_int = int(gid)
-            except (TypeError, ValueError):
-                continue
-            if not 0 <= gid_int <= 254:
-                continue
-            result = self.discover_devices(
-                group_filter=gid_int,
-                add_to_group=add_to_group,
-            )
-            total_found += int(result.get("found", 0) or 0)
-            responders = result.get("responders") or set()
-            merged_responders.update(responders)
-            assigned = result.get("assigned_group")
-            if assigned is not None:
-                last_assigned = assigned
-        return {
-            "found": total_found,
-            "responders": merged_responders,
-            "assigned_group": last_assigned,
-        }
+                mac = bytes(mac6).hex()
+            else:
+                mac = self.controller._to_hex_str(ev.get("sender3"))
+            if mac:
+                answers[mac.upper()] = int(ev.get("groupId") or 0) & 0xFF
+        return {"found": len(replies), "responders": set(answers), "answers": answers}
