@@ -1350,8 +1350,8 @@ class GatewayService:
         """Push a new ``P_RfConfig`` to a node over LoRa (OPC_RF_CONFIG).
 
         The node validates, persists to NVS, ACKs (``ACK_OK`` or
-        ``ACK_BAD_LEN`` / ``ACK_ERROR``), then reboots ~50 ms later
-        onto the new RF settings. The reboot drops the link, which is
+        ``ACK_BAD_LEN`` / ``ACK_ERROR``), then reboots onto the new RF
+        settings once that answer is out. The reboot drops the link, which is
         expected — the operator-facing outcome is the ACK, not a
         post-reboot heartbeat.
 

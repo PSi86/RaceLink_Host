@@ -36,6 +36,11 @@ BATTERY_RANGE_6S_MV = (12000, 25200)
 # doesn't flash false-positive warnings.
 BATTERY_CLASS_SPLIT_MV = 12000
 
+# A node makes its 3.3 V from the battery and cannot run on less than this. One
+# that reports less is supplied by something else, USB or Ethernet, and measures
+# an open input.
+BATTERY_PRESENT_MIN_MV = 3300
+
 
 class HostSettingsService:
     """Operator-facing host settings backed by the option store."""
@@ -66,7 +71,7 @@ class HostSettingsService:
             value = int(mV)
         except (TypeError, ValueError):
             return "unknown"
-        if value <= 0:
+        if value < BATTERY_PRESENT_MIN_MV:
             return "unknown"
         return "2s" if value < BATTERY_CLASS_SPLIT_MV else "6s"
 

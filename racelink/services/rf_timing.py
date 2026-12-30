@@ -2,8 +2,8 @@
 
 Single source of truth for every timeout / retry decision the RF
 code makes. Per-attempt timeouts are sized to typical LoRa
-round-trip on a healthy link (SF7BW125, ~50 B payload, < 1 s
-nominal). Bounded retries absorb transient packet loss without
+round-trip on a healthy link (SF7BW125, frames of at most 29 bytes,
+< 1 s nominal). Bounded retries absorb transient packet loss without
 inflating the worst case beyond the previous single-attempt
 budget.
 
