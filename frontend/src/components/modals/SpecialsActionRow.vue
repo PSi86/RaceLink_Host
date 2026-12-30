@@ -167,7 +167,8 @@ async function onSend() {
       toast.error(r.error || `Failed to send ${props.fn.label}.`)
       return
     }
-    toast.show(`Sent ${props.fn.label}.`)
+    if (r.problem) toast.error(`${props.fn.label}: ${r.problem}.`)
+    else toast.show(`Sent ${props.fn.label}.`)
     // Optional post-success refresh: actions that touch every property
     // in one shot (e.g. Reset to RaceLink defaults) declare
     // ``refresh: 'active-tab'`` so we re-read each option from the

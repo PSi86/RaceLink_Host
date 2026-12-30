@@ -6,8 +6,9 @@ from racelink.services.startblock_service import StartblockService
 
 
 class FakeStreamService:
-    def __init__(self):
+    def __init__(self, acked=lambda _slot: 1, expected=1):
         self.calls = []
+        self.acked, self.expected = acked, expected
 
     def send_stream(self, payload, groupId=None, device=None, expected_devices=None):
         self.calls.append(
@@ -18,7 +19,7 @@ class FakeStreamService:
                 "expected_devices": expected_devices,
             }
         )
-        return {"expected": 1, "acked": 1}
+        return {"expected": self.expected, "acked": self.acked(len(self.calls))}
 
 
 class FakeRepo:
@@ -236,6 +237,43 @@ class StartblockServiceTests(unittest.TestCase):
                 (2, "Pilot B", "R2"),
             ],
         )
+
+    def _control(self, stream, *, slots=8, count=1, **target):
+        blocks = []
+        for number in range(count):
+            block = RL_Device(
+                f"AABBCCDDEE{number:02X}", RL_Dev_Type.NODE_WLED_STARTBLOCK_REV3, "SB",
+                caps=RL_Dev_Type.NODE_WLED_STARTBLOCK_REV3,
+            )
+            block.groupId = 7
+            block.specials = {"startblock_slots": slots, "startblock_first_slot": 1}
+            blocks.append(block)
+        return StartblockService(FakeController(blocks), stream).send_startblock_control(**target)
+
+    def test_a_confirmed_control_has_no_problem(self):
+        for target in ({"target_group": 7}, {}):
+            with self.subTest(target):
+                self.assertIsNone(self._control(FakeStreamService(), **target)["problem"])
+
+    def test_a_missing_confirmation_names_the_slots(self):
+        for target in ({"target_group": 7}, {}):
+            with self.subTest(target):
+                self.assertEqual(
+                    self._control(FakeStreamService(acked=lambda slot: slot not in (2, 3)), slots=4, **target)["problem"],
+                    "no confirmation from the start block for slots 2, 3",
+                )
+
+    def test_one_of_two_start_blocks_is_not_enough(self):
+        result = self._control(FakeStreamService(expected=2), slots=1, count=2, target_group=7)
+        self.assertEqual(result["problem"], "no confirmation from the start block for slot 1")
+
+    def test_without_a_start_block_nothing_arrives(self):
+        self.assertEqual(self._control(FakeStreamService(), count=0, target_group=7)["problem"], "there is no start block")
+
+    def test_without_a_gateway_there_are_no_details(self):
+        service = StartblockService(FakeController(), FakeStreamService())
+        service.controller._require_transport = lambda _context: False
+        self.assertEqual(service.send_startblock_control(target_group=7), {})
 
 
 if __name__ == "__main__":

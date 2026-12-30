@@ -317,6 +317,25 @@ class SceneRunnerDispatchTests(_SceneFixture):
         self.assertEqual(len(controller.startblock_calls), 1)
         self.assertEqual(controller.startblock_calls[0]["params"]["fn_key"], "startblock_control")
 
+    def test_a_start_block_that_does_not_confirm_is_shown_but_does_not_stop_the_scene(self):
+        self.scenes.create(label="S", stop_on_error=True, actions=[
+            {"kind": KIND_STARTBLOCK, "target": {"kind": "group", "value": 1}, "params": {"fn_key": "startblock_control"}},
+            {"kind": KIND_SYNC},
+        ])
+        sync = _RecordingSyncService()
+        runner, controller = _make_runner(scenes=self.scenes, sync_service=sync)
+        problem = "no confirmation from the start block for slot 1"
+        controller.sendStartblockControl = lambda **_kwargs: {"sent": [{}], "problem": problem}
+
+        block, after = runner.run("s").actions
+        self.assertEqual((block.ok, block.degraded, block.error), (False, True, problem))
+        self.assertTrue(after.ok)
+
+        controller.sendStartblockControl = lambda **_kwargs: {"sent": [{}], "problem": None}
+        self.assertTrue(runner.run("s").ok)
+        controller.sendStartblockControl = lambda **_kwargs: {}
+        self.assertEqual(runner.run("s").actions[0].error, "send_failed")
+
     def test_sync_action_emits_one_broadcast(self):
         self.scenes.create(label="Sy", actions=[{"kind": KIND_SYNC}])
         sync = _RecordingSyncService()

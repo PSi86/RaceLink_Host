@@ -7,19 +7,18 @@ records the outcome in the device's specials state.
 
 Public API:
 
-* ``send_startblock(targetDevice=None, targetGroup=None,
-  params=...) -> bool`` — entry-point used by both the WebUI
-  Specials path and the scene runner's ``startblock`` action
-  kind.
+* ``send_startblock_control(target_device=None, target_group=None,
+  params=...) -> dict`` — entry-point used by the WebUI
+  Specials path, the scene runner's ``startblock`` action
+  kind and the event action of the RotorHazard plugin.
 
 Notes:
 
 * The start block shows A to Z, digits and a few signs only.
   ``sanitize_pilot_name`` turns other letters into these: umlauts
   are spelled out, the rest loses its accents.
-* Returns ``False`` if the target device has no STARTBLOCK
-  capability (caps filter introduced in C5 prevents most
-  mis-targets at the editor).
+* ``problem`` in the returned details says what did not arrive.
+  Every place that sends a control has to show it.
 """
 
 from __future__ import annotations
@@ -86,6 +85,20 @@ def build_startblock_payload_v1(
     out.append(len(name_bytes))
     out.extend(name_bytes)
     return bytes(out)
+
+
+def _control_problem(result: dict) -> str | None:
+    if result.get("error"):
+        return str(result["error"])
+    if not result["sent"]:
+        return "there is no start block"
+    missed = [
+        str(slot["slot"]) for slot in result["sent"]
+        if not slot["result"].get("acked") or slot["result"]["acked"] < slot["result"].get("expected", 0)
+    ]
+    if not missed:
+        return None
+    return f"no confirmation from the start block for slot{'s' if len(missed) > 1 else ''} {', '.join(missed)}"
 
 
 class StartblockService:
@@ -196,6 +209,15 @@ class StartblockService:
         return slot_to_dev, dev_ranges
 
     def send_startblock_control(self, *, target_device=None, target_group=None, params=None):
+        """Show the pilots on the start blocks of a device, a group, or on all.
+
+        ``{}`` without a gateway. Otherwise the details, and ``problem``: why it
+        has not arrived everywhere, in words for the operator, or ``None``.
+        """
+        result = self._send_control(target_device=target_device, target_group=target_group, params=params)
+        return {**result, "problem": _control_problem(result)} if result else result
+
+    def _send_control(self, *, target_device, target_group, params):
         if not self.controller._require_transport("sendStartblockControl"):
             return {}
 

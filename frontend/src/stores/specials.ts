@@ -304,7 +304,7 @@ export const useSpecialsStore = defineStore('specials', () => {
   async function sendAction(
     fn: SpecialFunctionMeta,
     params: Record<string, unknown>,
-  ): Promise<{ ok: boolean; error?: string; busy?: boolean }> {
+  ): Promise<{ ok: boolean; error?: string; busy?: boolean; problem?: string }> {
     const dev = currentDevice.value
     if (!dev) return { ok: false, error: 'no device' }
     const r = await apiPost('/api/specials/action', {
@@ -312,7 +312,14 @@ export const useSpecialsStore = defineStore('specials', () => {
       function: fn.key,
       params,
     })
-    return { ok: Boolean(r?.ok), error: typeof r?.error === 'string' ? r.error : undefined, busy: Boolean(r?.busy) }
+    // Sent, but the device has not confirmed it (start block control).
+    const problem = (r?.result as { problem?: unknown } | null | undefined)?.problem
+    return {
+      ok: Boolean(r?.ok),
+      error: typeof r?.error === 'string' ? r.error : undefined,
+      busy: Boolean(r?.busy),
+      problem: typeof problem === 'string' ? problem : undefined,
+    }
   }
 
   return {

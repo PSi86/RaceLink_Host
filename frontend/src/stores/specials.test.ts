@@ -2,7 +2,8 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
-import type { Device, SpecialOptionMeta, TaskSnapshot, TaskWait } from '@/api/types'
+import type { Device, SpecialFunctionMeta, SpecialOptionMeta, TaskSnapshot, TaskWait } from '@/api/types'
+import SpecialsActionRow from '@/components/modals/SpecialsActionRow.vue'
 import SpecialsOptionRow from '@/components/modals/SpecialsOptionRow.vue'
 import { useToast } from '@/composables/useToast'
 import { useGatewayStore } from './gateway'
@@ -79,5 +80,25 @@ describe('saving a node setting', () => {
     useGatewayStore().applyTask(saving({ state: 'done', result: {} }))
     await flushPromises()
     expect(live()).toEqual({ status: 'ok', value: 10 })
+  })
+})
+
+describe('sending a start block control', () => {
+  it('does not say "Sent" when the start block has not confirmed it', async () => {
+    setActivePinia(createPinia())
+    const fn = { key: 'startblock_control', label: 'Startblock Control', vars: [] } as unknown as SpecialFunctionMeta
+    useSpecialsStore().openFor(device(10))
+    const row = mount(SpecialsActionRow, { props: { fn, optionsByKey: {}, device: device(10) } })
+    const send = async (problem: string | null) => {
+      api.post.mockResolvedValue({ ok: true, result: { sent: [], problem } })
+      await row.find('button').trigger('click')
+      await flushPromises()
+      return useToast().queue.value.at(-1)
+    }
+    expect(await send(null)).toMatchObject({ variant: 'info', message: 'Sent Startblock Control.' })
+    expect(await send('no confirmation from the start block for slot 1')).toMatchObject({
+      variant: 'error',
+      message: 'Startblock Control: no confirmation from the start block for slot 1.',
+    })
   })
 })

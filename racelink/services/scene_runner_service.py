@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import logging
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Dict, List, Optional
 
 from ..transport.broadcast_fanout import has_gateway, networks_of_group
@@ -175,6 +175,8 @@ class SceneRunnerService:
         # Distinguishes the explicit-empty case from auto-empty (the
         # latter still falls back to all_attached for back-compat).
         self._broadcast_is_explicit_empty: bool = False
+        # What the start blocks did not confirm in the current step.
+        self._startblock_problem: Optional[str] = None
 
     @property
     def rl_presets_service(self):
@@ -547,7 +549,10 @@ class SceneRunnerService:
             method = getattr(self.controller, "sendStartblockControl", None)
             if method is None:
                 return False
-            return bool(method(**payload))
+            outcome = method(**payload)
+            if isinstance(outcome, dict):
+                self._startblock_problem = outcome.get("problem")
+            return bool(outcome)
         logger.debug("scene runner: unknown op.sender %r — skipped", sender)
         return False
 
@@ -775,7 +780,12 @@ class SceneRunnerService:
         return sorted(ids)
 
     def _run_startblock(self, index: int, action: dict, started: int) -> ActionResult:
-        return self._plan_and_execute(KIND_STARTBLOCK, index, action, started)
+        """A start block that did not confirm makes the step degraded. The scene goes on."""
+        self._startblock_problem = None
+        result = self._plan_and_execute(KIND_STARTBLOCK, index, action, started)
+        if not (result.ok and self._startblock_problem):
+            return result
+        return replace(result, ok=False, degraded=True, error=self._startblock_problem)
 
     def _run_sync(self, index: int, started: int) -> ActionResult:
         # ts24 is injected at dispatch time inside ``_dispatch_op`` —
