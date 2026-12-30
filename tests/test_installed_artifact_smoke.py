@@ -46,7 +46,9 @@ class InstalledArtifactSmokeTests(unittest.TestCase):
             _build_backend.build_sdist(str(dist_dir))
             wheel_path = dist_dir / wheel_name
 
-            venv.EnvBuilder(with_pip=False).create(venv_dir)
+            # Links as `python -m venv` makes them: a copy of a static Python does not start
+            # when the tests themselves run in a virtual environment.
+            venv.EnvBuilder(with_pip=False, symlinks=os.name != "nt").create(venv_dir)
             python_exe = _venv_python(venv_dir)
             site_packages_dir = _site_packages_dir(python_exe, temp_dir)
             site_packages_dir.mkdir(parents=True, exist_ok=True)

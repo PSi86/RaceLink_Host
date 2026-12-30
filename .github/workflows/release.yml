@@ -18,7 +18,13 @@ permissions:
   contents: write
 
 jobs:
+  tests:
+    uses: ./.github/workflows/tests.yml
+    with:
+      ref: ${{ inputs.target_branch }}
+
   build-release:
+    needs: tests
     runs-on: ubuntu-latest
 
     steps:

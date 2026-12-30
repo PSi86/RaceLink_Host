@@ -1479,8 +1479,8 @@ class WebApiStaticGuardTests(unittest.TestCase):
                     imported.add(alias.asname or alias.name)
             elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 assigned.add(node.name)
-                for arg in getattr(node, "args", ast.arguments()).args:
-                    assigned.add(arg.arg)
+                if not isinstance(node, ast.ClassDef):
+                    assigned.update(arg.arg for arg in node.args.args)
             elif isinstance(node, ast.Name):
                 if isinstance(node.ctx, ast.Store):
                     assigned.add(node.id)

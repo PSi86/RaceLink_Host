@@ -41,7 +41,7 @@ configuration on Linux, see
 
 ```bash
 # Test suite
-py -3 -m unittest discover -s tests -v
+py -3 scripts/run_tests.py
 
 # Local install for development
 py -3 -m pip install --no-deps --no-build-isolation .
