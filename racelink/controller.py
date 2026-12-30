@@ -2330,12 +2330,13 @@ class RaceLink_Host:
         """Compatibility helper forwarding heat-slot lookup to the active source adapter."""
         return self.startblock_service.get_current_heat_slot_list()
 
-    def sendStartblockControl(self, *, targetDevice=None, targetGroup=None, params=None):
+    def sendStartblockControl(self, *, targetDevice=None, targetGroup=None, params=None, networks=None):
         """Compatibility entrypoint forwarding startblock dispatch to StartblockService."""
         return self.startblock_service.send_startblock_control(
             target_device=targetDevice,
             target_group=targetGroup,
             params=params,
+            networks=networks,
         )
 
     def _normalize_startblock_slot_list(self, slot_list):

@@ -8,7 +8,7 @@ records the outcome in the device's specials state.
 Public API:
 
 * ``send_startblock_control(target_device=None, target_group=None,
-  params=...) -> dict`` — entry-point used by the WebUI
+  params=..., networks=None) -> dict`` — entry-point used by the WebUI
   Specials path, the scene runner's ``startblock`` action
   kind and the event action of the RotorHazard plugin.
 
@@ -24,12 +24,15 @@ Notes:
 from __future__ import annotations
 
 import re
+import time
 import unicodedata
 
 from ..domain import RL_Device, get_dev_type_info, state_scope
 from ..transport import mac_last3_from_hex
+from . import rf_timing
 
 _STARTBLOCK_VER = 0x01
+ALL_GROUPS = 255
 
 # Letters that become something else than themselves without their marks. Written
 # as escapes: tests/test_no_german_in_ui.py takes the letters for German text.
@@ -87,6 +90,10 @@ def build_startblock_payload_v1(
     return bytes(out)
 
 
+def _plural(count: int) -> str:
+    return "" if count == 1 else "s"
+
+
 def _control_problem(result: dict) -> str | None:
     if result.get("error"):
         return str(result["error"])
@@ -96,9 +103,14 @@ def _control_problem(result: dict) -> str | None:
         str(slot["slot"]) for slot in result["sent"]
         if not slot["result"].get("acked") or slot["result"]["acked"] < slot["result"].get("expected", 0)
     ]
-    if not missed:
-        return None
-    return f"no confirmation from the start block for slot{'s' if len(missed) > 1 else ''} {', '.join(missed)}"
+    problems = []
+    if missed:
+        problems.append(f"no confirmation from the start block for slot{_plural(len(missed))} {', '.join(missed)}")
+    offline = result.get("offline")
+    if offline:
+        verb = "is" if len(offline) == 1 else "are"
+        problems.append(f"start block{_plural(len(offline))} {', '.join(offline)} {verb} offline")
+    return "; ".join(problems) or None
 
 
 class StartblockService:
@@ -150,7 +162,7 @@ class StartblockService:
         if target_device is not None:
             return [target_device] if self.is_startblock_device(target_device) else []
 
-        if target_group is not None:
+        if target_group is not None and int(target_group) != ALL_GROUPS:
             gid = int(target_group)
             return [
                 dev
@@ -208,16 +220,33 @@ class StartblockService:
 
         return slot_to_dev, dev_ranges
 
-    def send_startblock_control(self, *, target_device=None, target_group=None, params=None):
+    def _still_offline(self, devices) -> list[str]:
+        """Names of these start blocks, without those that come back.
+
+        A stream waits only for the ones that are online, if there are any. One
+        that is back answers all the same, a moment later.
+        """
+        until = time.monotonic() + rf_timing.COLLECT_IDLE_TIMEOUT_S
+        while True:
+            offline = [str(dev.name or dev.addr) for dev in devices if not dev.link_online]
+            if not offline or time.monotonic() >= until:
+                return offline
+            time.sleep(0.05)
+
+    def send_startblock_control(self, *, target_device=None, target_group=None, params=None, networks=None):
         """Show the pilots on the start blocks of a device, a group, or on all.
+
+        Group 255 are all start blocks. ``networks`` limits them to those of
+        these networks.
 
         ``{}`` without a gateway. Otherwise the details, and ``problem``: why it
         has not arrived everywhere, in words for the operator, or ``None``.
         """
-        result = self._send_control(target_device=target_device, target_group=target_group, params=params)
+        result = self._send_control(
+            target_device=target_device, target_group=target_group, params=params, networks=networks)
         return {**result, "problem": _control_problem(result)} if result else result
 
-    def _send_control(self, *, target_device, target_group, params):
+    def _send_control(self, *, target_device, target_group, params, networks):
         if not self.controller._require_transport("sendStartblockControl"):
             return {}
 
@@ -247,6 +276,8 @@ class StartblockService:
             # unconfigured startblock; a group with no startblock device sends
             # nothing.
             devices = self.iter_startblock_devices(target_group=group_id)
+            if networks is not None:
+                devices = [dev for dev in devices if not dev.network_id or str(dev.network_id) in networks]
             _slot_to_dev, dev_ranges = self._build_device_slot_mapping(devices)
             # Devices covering each slot. Unlike ``slot_to_dev`` (first owner
             # only), this keeps EVERY startblock device whose configured range
@@ -257,6 +288,7 @@ class StartblockService:
                 for slot in range(first_slot, last_slot + 1):
                     slot_to_devs.setdefault(slot, []).append(dev)
             sent = []
+            not_awaited: dict[str, RL_Device] = {}
             for slot0, callsign, racechannel in slots_0based:
                 slot1 = slot0 + 1
                 covering = slot_to_devs.get(slot1)
@@ -268,14 +300,12 @@ class StartblockService:
                 # when several devices share a slot range). The ACK-expectation
                 # is scoped to just the startblock devices covering this slot,
                 # so a non-startblock node sharing the group is never awaited.
-                sent.append(
-                    {
-                        "slot": slot1,
-                        "result": self.stream_service.send_stream(
-                            payload, groupId=group_id, expected_devices=covering,
-                        ),
-                    }
+                outcome = self.stream_service.send_stream(
+                    payload, groupId=group_id, expected_devices=covering,
                 )
+                sent.append({"slot": slot1, "result": outcome})
+                if outcome.get("expected", 0) < len(covering):
+                    not_awaited.update((dev.addr, dev) for dev in covering if not dev.link_online)
             return {
                 "mode": "group",
                 "groupId": group_id,
@@ -284,6 +314,7 @@ class StartblockService:
                     for (dev, first_slot, last_slot) in dev_ranges
                 ],
                 "sent": sent,
+                "offline": self._still_offline(not_awaited.values()),
             }
 
         if target_device is not None:

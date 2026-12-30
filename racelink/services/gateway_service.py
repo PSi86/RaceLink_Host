@@ -843,10 +843,12 @@ class GatewayService:
             pool = list(expected_devices) if expected_devices is not None else [
                 dev for dev in self.controller.device_repository.list() if int(dev.groupId or 0) == int(groupId)
             ]
-        total = {"expected": 0, "acked": 0}
+        route_of = {dev.addr: self.controller.transport_for_device(dev.addr) for dev in pool}
+        # One without a gateway gets nothing, and is not confirmed.
+        total = {"expected": sum(route not in routes for route in route_of.values()), "acked": 0}
         for route in routes:
             part = self._stream_on(route, payload, groupId, None, retries, timeout_s, [
-                dev for dev in pool if self.controller.transport_for_device(dev.addr) is route
+                dev for dev in pool if route_of[dev.addr] is route
             ])
             total = {key: total[key] + part.get(key, 0) for key in total}
         return total

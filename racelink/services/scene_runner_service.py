@@ -549,6 +549,9 @@ class SceneRunnerService:
             method = getattr(self.controller, "sendStartblockControl", None)
             if method is None:
                 return False
+            scope = self._target_for_op(op)
+            if scope is not None:
+                payload["networks"] = scope.network_ids
             outcome = method(**payload)
             if isinstance(outcome, dict):
                 self._startblock_problem = outcome.get("problem")
@@ -562,7 +565,11 @@ class SceneRunnerService:
         if device is not None:
             return {str(device.network_id)} if getattr(device, "network_id", None) else set()
         if op.target_group == 255 or op.sender == "send_sync":
-            wanted = set(networks_of_group(self.controller, 255))
+            if op.sender == "send_startblock":
+                blocks = self.controller.startblock_service.iter_startblock_devices()
+                wanted = {str(dev.network_id) for dev in blocks if dev.network_id}
+            else:
+                wanted = set(networks_of_group(self.controller, 255))
             if self._current_broadcast_scope is not None:
                 wanted &= set(self._current_broadcast_scope.network_ids)
             return wanted
