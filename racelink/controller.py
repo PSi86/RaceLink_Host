@@ -57,6 +57,7 @@ from racelink.transport import (
     mac_last3_from_hex,
 )
 from racelink.transport.broadcast_fanout import serves_another_network
+from racelink.transport.port_usage import ports_left_alone
 
 logger = logging.getLogger(__name__)
 
@@ -1486,6 +1487,9 @@ class RaceLink_Host:
 
             if not gateways:
                 reason = "No RaceLink Gateway module discovered or configured"
+                in_use = ports_left_alone()
+                if in_use:
+                    reason += f" (in use by something else and not searched: {', '.join(in_use)})"
                 self._handle_no_rf_gateway(
                     reason=reason, origin=origin, code=GW_ERR_NOT_FOUND,
                 )

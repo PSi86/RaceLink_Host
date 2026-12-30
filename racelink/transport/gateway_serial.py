@@ -35,6 +35,7 @@ from .gateway_events import (
     TX_REJECT_UNKNOWN,
 )
 from .off_channel import OffChannel
+from .port_usage import forget_except, leave_alone, port_holder
 
 # P_RfConfig wire layout lives in racelink/protocol/packets.py as
 # RF_CONFIG_STRUCT (single source of truth shared with the LoRa-side
@@ -316,6 +317,14 @@ class GatewaySerialTransport(OffChannel):
     def discover_and_open(self) -> bool:
         self.last_discovery_had_busy_port = False
         if self.port:
+            holder = port_holder(self.port)
+            if holder is not None:
+                # Somebody has chosen this port for the gateway, and something
+                # else works with it. Opening it too would disturb both.
+                raise serial.SerialException(
+                    f"Port busy: {self.port} is in use by another part of the system "
+                    f"(process {holder}), for example as a RotorHazard receiver."
+                )
             try:
                 self.ser.port = self.port
                 try:
@@ -342,6 +351,9 @@ class GatewaySerialTransport(OffChannel):
 
         for p in serial.tools.list_ports.comports():
             if not self._is_usb_port(p):
+                continue
+            if leave_alone(p.device):
+                self.last_discovery_had_busy_port = True
                 continue
 
             try:
@@ -432,12 +444,17 @@ class GatewaySerialTransport(OffChannel):
         observed in bench-test #6 (B detached → A detached 5s later)
         was driven by ``MissingTransportTracker``'s poll calling
         ``enumerate_all`` while A was still happily attached.
+
+        A port that any program has open is skipped too, RotorHazard
+        included (see :mod:`.port_usage`).
         """
         excluded = set(exclude_ports or ())
         found: list[tuple[str, str | None]] = []
         payload = struct.pack(">BBBB", 0x00, 0x01, 1, 0xFF)
         ident = b"RaceLink_Gateway_v4"
-        for p in serial.tools.list_ports.comports():
+        ports = list(serial.tools.list_ports.comports())
+        forget_except({p.device for p in ports})
+        for p in ports:
             if p.device in excluded:
                 continue
             try:
@@ -447,6 +464,8 @@ class GatewaySerialTransport(OffChannel):
                     continue
             except Exception:
                 # swallow-ok: portinfo without description -> skip
+                continue
+            if leave_alone(p.device):
                 continue
             tmp = serial.Serial(timeout=0.5, write_timeout=_WRITE_TIMEOUT_S)
             tmp.baudrate = 921600
