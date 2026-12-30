@@ -112,5 +112,39 @@ class SameSlotTests(StartBlockSteps):
         self.assertTrue(self.second.link_online)
 
 
+class OrderTests(StartBlockSteps):
+    """The host waits for the answer of one that is off. The others must not wait with it."""
+
+    def slots_sent(self, target):
+        """``(gateway, slot)`` in the order in which they went out."""
+        order = []
+        for name, radio in (("a", self.a), ("b", self.b)):
+            send = radio.send_stream
+            radio.send_stream = lambda *, recv3, payload, name=name, send=send: (
+                order.append((name, payload[1])), send(recv3=recv3, payload=payload))[1]
+        self.step(target)
+        return order
+
+    def test_the_network_with_a_start_block_that_is_on_comes_first(self):
+        self.start_block(self.dev_b, slot=1)
+        self.a.nodes = {}
+        self.start(self.a, self.b)
+        self.dev_a.link_online, self.dev_b.link_online = False, True
+        self.assertEqual(self.slots_sent({"kind": "broadcast"}), [("b", 1), ("a", 1)])
+
+    def test_the_slots_of_a_start_block_that_is_on_come_first(self):
+        second = self.start_block(self.known(NODE_3, 1), slot=3)
+        self.a.nodes = {NODE_3: 1}
+        self.start(self.a)
+        self.dev_a.link_online, second.link_online = False, True
+        self.assertEqual(self.slots_sent({"kind": "groups", "value": [1]}), [("a", 3), ("a", 1)])
+
+    def test_the_slots_keep_their_order_otherwise(self):
+        self.dev_a.specials["startblock_slots"] = 3
+        self.start(self.a)
+        self.dev_a.link_online = True
+        self.assertEqual(self.slots_sent({"kind": "groups", "value": [1]}), [("a", 1), ("a", 2), ("a", 3)])
+
+
 if __name__ == "__main__":
     unittest.main()

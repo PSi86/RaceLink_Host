@@ -861,7 +861,9 @@ class GatewayService:
         # One without a gateway gets nothing, and is not confirmed.
         unreached = [addr for addr, route in route_of.items() if route not in routes]
         total: dict[str, Any] = {"expected": len(unreached), "acked": 0, "silent": unreached}
-        for route in routes:
+        # First where a device is online: nobody waits for the answer of one that is off.
+        online = [route_of[dev.addr] for dev in pool if dev.link_online]
+        for route in sorted(routes, key=lambda route: route not in online):
             part = self._stream_on(route, payload, groupId, None, retries, timeout_s, [
                 dev for dev in pool if route_of[dev.addr] is route
             ])

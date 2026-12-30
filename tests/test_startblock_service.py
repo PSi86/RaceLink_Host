@@ -217,6 +217,7 @@ class StartblockServiceTests(unittest.TestCase):
         self.assertIs(stream_service.calls[1]["device"], dev_a)
         self.assertIs(stream_service.calls[2]["device"], dev_b)
         self.assertIs(stream_service.calls[3]["device"], dev_b)
+        self.assertEqual([d["device"] for d in result["devices"]], [dev_a.addr, dev_b.addr])
         self.assertEqual(result["devices"][0]["first"], 1)
         self.assertEqual(result["devices"][1]["first"], 3)
 

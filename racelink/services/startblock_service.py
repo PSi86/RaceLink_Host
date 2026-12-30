@@ -285,11 +285,13 @@ class StartblockService:
             sent = []
             silent: dict[str, tuple[RL_Device, list[int]]] = {}
             not_awaited: dict[str, tuple[RL_Device, list[int]]] = {}
-            for slot0, callsign, racechannel in slots_0based:
+            # First the slots of the start blocks that are online: the host waits
+            # for the answer of one that is off, and the others need not.
+            shown = [slot for slot in slots_0based if slot[0] + 1 in slot_to_devs]
+            shown.sort(key=lambda slot: not any(dev.link_online for dev in slot_to_devs[slot[0] + 1]))
+            for slot0, callsign, racechannel in shown:
                 slot1 = slot0 + 1
-                covering = slot_to_devs.get(slot1)
-                if not covering:
-                    continue  # no startblock device in this group covers this slot
+                covering = slot_to_devs[slot1]
                 payload = build_startblock_payload_v1(slot1, racechannel, callsign)
                 # Broadcast each slot to the group (ONE packet reaches every
                 # device that covers it — N redundant unicasts would be wrong
@@ -341,7 +343,7 @@ class StartblockService:
             sent.append(
                 {
                     "slot": slot1,
-                    "device": getattr(dev, "deviceId", getattr(dev, "mac", None)),
+                    "device": dev.addr,
                     "result": outcome,
                 }
             )
@@ -352,7 +354,7 @@ class StartblockService:
             "mode": "unicast",
             "devices": [
                 {
-                    "device": getattr(dev, "deviceId", getattr(dev, "mac", None)),
+                    "device": dev.addr,
                     "first": first_slot,
                     "last": last_slot,
                 }
