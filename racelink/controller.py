@@ -138,9 +138,9 @@ class RaceLink_Host:
         #   * the TX-listener path (``GatewayService.on_transport_tx``)
         #     stamps a new expectation when an outbound unicast goes
         #     out — runs on whatever thread called ``_send_m2n``;
-        #   * the RX-reader path (``pending_try_match`` /
-        #     ``pending_window_closed``) reads the expectation and
-        #     clears it on a matching reply or window-closed.
+        #   * the RX-reader path (``pending_try_match``) reads the
+        #     expectation and clears it on a matching reply; a timer
+        #     (``_answer_overdue``) does it when none has come.
         # ``_pending_expect_lock`` keeps the read+clear atomic so a TX
         # thread cannot wedge a new expectation between an RX-thread
         # snapshot and its clear (lost-update). The clear helpers below
@@ -2567,9 +2567,6 @@ class RaceLink_Host:
 
     def _pending_try_match(self, ev: dict) -> None:
         return self.gateway_service.pending_try_match(ev)
-
-    def _pending_window_closed(self, ev: dict) -> None:
-        return self.gateway_service.pending_window_closed(ev)
 
     def getDeviceFromAddress(self, addr: str) -> Optional[RL_Device]:
         """MAC as a hex string without separators: 12 chars (full) or 6 chars (last 3 bytes)."""

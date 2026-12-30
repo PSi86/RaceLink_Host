@@ -8,8 +8,9 @@ The single largest service in the host. Owns:
 * The **TX listener path** (``on_transport_tx``) that stamps a pending
   expectation when a unicast request goes out, and the matching
   **RX listener path** (``on_transport_event`` →
-  ``pending_try_match`` / ``pending_window_closed``) that clears the
-  expectation on a reply or window-closed.
+  ``pending_try_match``) that clears the expectation on a reply. A
+  device that has not answered in time is shown as offline
+  (``_answer_overdue``).
 * **Reconnect** (``schedule_reconnect``) and **auto-restore**
   (``_spawn_auto_reassign_worker`` via a bounded
   ``ThreadPoolExecutor``) when the gateway disconnects or a node
@@ -72,6 +73,10 @@ from .pending_requests import (
 )
 from . import rf_timing
 from .wait_report import report_wait
+
+# Without an answer to these it is open whether the device is there: older
+# firmware does not answer when it does not know the setting.
+_MAY_STAY_UNANSWERED = frozenset({int(LP.OPC_GET_CONFIG) & 0x7F, int(LP.OPC_GET_RF_CONFIG) & 0x7F})
 
 #: How often a gateway is told to go back to its channel, 1 s each.
 RETURN_ATTEMPTS = 3
@@ -579,6 +584,9 @@ class GatewayService:
             opcode7,
             per,
         )
+        if sender_dev is not None and opcode7 not in _MAY_STAY_UNANSWERED:
+            with self._state_lock():
+                sender_dev.mark_offline(f"Missing reply ({opcode_name})")
         return last_events, False
 
 
@@ -987,7 +995,11 @@ class GatewayService:
             if attempt < int(retries):
                 time.sleep(rf_timing.STREAM_RETRY_DELAY_S)
 
-        return outcome()
+        result = outcome()
+        if device is not None and result["silent"]:
+            with self._state_lock():
+                device.mark_offline("Missing reply (STREAM_M2N)")
+        return result
 
     def wait_rx_window(
         self,
@@ -1702,6 +1714,12 @@ class GatewayService:
 
     def on_transport_tx(self, ev: dict) -> None:
         try:
+            if ev and ev.get("type") == "TX_OUTCOME" and ev.get("outcome") != "SUCCESS":
+                # It was not sent, so the device owes no answer.
+                refused = self.controller.read_pending_expect(gateway_id=ev.get("gateway_id"))
+                if refused and refused["sender_last3"] == bytes(ev.get("recv3") or b"").hex().upper():
+                    self.controller.clear_pending_expect_if(refused)
+                return
             if not ev or ev.get("type") != "TX_M2N":
                 return
             recv3 = ev.get("recv3")
@@ -1746,6 +1764,11 @@ class GatewayService:
                 ts=time.time(),
                 gateway_id=ev.get("gateway_id"),
             )
+            if opcode7 not in _MAY_STAY_UNANSWERED:
+                awaited = self.controller.read_pending_expect(gateway_id=ev.get("gateway_id"))
+                timer = threading.Timer(rf_timing.ANSWER_OVERDUE_S, self._answer_overdue, [awaited])
+                timer.daemon = True
+                timer.start()
         except Exception:
             logger.exception("RaceLink: TX hook failed")
 
@@ -1830,16 +1853,9 @@ class GatewayService:
                 return
 
             if t in (EV_STATE_CHANGED, EV_STATE_REPORT):
+                # The state says nothing about an answer that is still awaited:
+                # not every gateway opens a window for it, see _answer_overdue.
                 self.log_state_event(ev)
-                # Post-Batch-B: pending unicast requests time out via the
-                # registry's wall-clock deadline rather than via an explicit
-                # RX_WINDOW_CLOSED event. We still trigger the timeout-style
-                # pending_window_closed sweep on the RX_WINDOW -> non-window
-                # transition so the legacy "missing reply" path still fires
-                # for the broadcast-fallback callers that depend on it.
-                state_byte = int(ev.get("state_byte", -1))
-                if state_byte != GATEWAY_STATE_RX_WINDOW:
-                    self.pending_window_closed(ev)
                 return
 
             if t == EV_TX_REJECTED:
@@ -1968,7 +1984,10 @@ class GatewayService:
                 # the operator drives import via the dialog's
                 # divergence-resolution buttons (POST
                 # /api/specials/config/import).
-                pass
+                with self._state_lock():
+                    dev = self.controller.getDeviceFromAddress(self.controller._to_hex_str(ev.get("sender3")))
+                    if dev:
+                        dev.mark_online()
             elif int(opc) == int(LP.OPC_DEVICES) and ev.get("reply") == "IDENTIFY_REPLY":
                 mac6 = ev.get("mac6")
                 if isinstance(mac6, (bytes, bytearray)) and len(mac6) == 6:
@@ -2769,25 +2788,17 @@ class GatewayService:
         except Exception:
             logger.exception("RaceLink: pending match failed")
 
-    def pending_window_closed(self, ev: dict) -> None:
-        # A5: snapshot + CAS-clear, same shape as pending_try_match. A
-        # window-closed without a reply means *the expectation we were
-        # tracking* timed out — if the TX thread has since stamped a
-        # new one, that new request is for a different operation and
-        # must not be wiped.
-        # Stage 2 Part 3: only the source-gateway's slot can be cleared
-        # by its own window-closed event.
-        p = self.controller.read_pending_expect(gateway_id=ev.get("gateway_id"))
-        if not p:
-            return
+    def _answer_overdue(self, awaited: Optional[dict]) -> None:
+        """The device has not answered ``awaited`` in time. Show it as offline.
 
-        try:
-            dev = p.get("dev")
-            rule = p.get("rule")
-            opcode7 = int(p.get("opcode7", -1)) & 0x7F
-            name = getattr(rule, "name", f"opc=0x{opcode7:02X}")
-            with self._state_lock():
-                if dev:
-                    dev.mark_offline(f"Missing reply ({name})")
-        finally:
-            self.controller.clear_pending_expect_if(p)
+        Nothing to do if it has answered, if a later request to a device of the
+        same gateway has taken its place, or if the device was heard since, for
+        example through another gateway.
+        """
+        if awaited is None or not self.controller.clear_pending_expect_if(awaited):
+            return
+        name = getattr(awaited["rule"], "name", f"opc=0x{awaited['opcode7']:02X}")
+        dev = awaited["dev"]
+        with self._state_lock():
+            if not (dev.link_online and dev.link_ts >= awaited["ts"]):
+                dev.mark_offline(f"Missing reply ({name})")

@@ -273,29 +273,6 @@ class GatewayServiceTests(unittest.TestCase):
         self.assertTrue(controller.dev.ack_ok())
         self.assertEqual(controller.applied, [(controller.dev, 0x04, 1)])
 
-    def test_pending_window_closed_marks_device_offline(self):
-        controller = FakeController()
-        service = GatewayService(controller)
-        # Stage 2 Part 3: legacy slot is keyed by ``None``. The
-        # pending_window_closed event we drive below has no
-        # ``gateway_id`` tag (mirroring the pre-Part-3 single-gateway
-        # path) so the lookup falls through to the legacy slot.
-        controller._pending_expect[None] = {
-            "dev": controller.dev,
-            "rule": type("Rule", (), {"name": "STATUS"})(),
-            "opcode7": LP.OPC_STATUS,
-            "sender_last3": "DDEEFF",
-            "gateway_id": None,
-        }
-
-        service.pending_window_closed(dict(_RX_WINDOW_CLOSED_TRANSITION))
-
-        self.assertFalse(controller.dev.link_online)
-        self.assertEqual(controller.dev.link_error, "Missing reply (STATUS)")
-        # Stage 2 Part 3: the CAS-clear drops the matching slot from
-        # the per-gateway dict — the dict itself stays (now empty).
-        self.assertEqual(controller._pending_expect, {})
-
     def test_send_stream_passes_raw_payload_to_transport(self):
         controller = FakeController()
         service = GatewayService(controller)

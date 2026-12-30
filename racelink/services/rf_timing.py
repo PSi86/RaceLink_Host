@@ -78,6 +78,13 @@ gateway radio finishes its RX → TX transition before the next
 TX queues. Mirrors the value ``send_stream`` already used.
 """
 
+ANSWER_OVERDUE_S: float = UNICAST_ATTEMPT_TIMEOUT_S + 0.5
+"""How long a device may take to answer until it is shown as offline (seconds).
+
+Longer than one attempt with its cooldown, so that a repeated request starts
+the time again. The rare late answers measured on the bench took up to 1.55 s.
+"""
+
 
 GROUP_RESTORE_WAIT_S: float = 30.0
 """How long to wait for groups that are being sent in the background.
