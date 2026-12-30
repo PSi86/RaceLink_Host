@@ -7,6 +7,7 @@ import sys
 import tempfile
 import types
 import unittest
+from unittest import mock
 
 from tests._flask_stub import install_flask
 from racelink.domain import RL_Device, RL_DeviceGroup, RL_Dev_Type
@@ -1977,6 +1978,30 @@ class _EthGatewayContext(_FakeContext):
             uiPresetList = []
 
         self.rl_instance = _RL()
+
+
+class GatewayReleaseTests(unittest.TestCase):
+    """/api/gateways names the release of each attached gateway."""
+
+    def test_release_and_whether_it_fits(self):
+        api_module = _import_api_module()
+        api_module.jsonify = lambda payload: payload
+        context = _EthGatewayContext()
+        rl = context.rl_instance
+        records = [{"ident_mac": f"AA:BB:CC:DD:EE:0{i}", "state": "bound"} for i in range(4)]
+        rl.gateway_bind_service = types.SimpleNamespace(snapshot=lambda: {"gateways": records})
+        # The fourth one has a record but is not attached any more.
+        rl.transports = rl.transports + [
+            types.SimpleNamespace(kind="rf", ident_mac=r["ident_mac"].lower(), gateway_version=v)
+            for r, v in zip(records, [(1, 0, 3), (), None])
+        ]
+        blueprint = _FakeBlueprint()
+        with mock.patch("racelink.domain.release.VERSION", "1.0.0"):
+            api_module.register_api_routes(blueprint, context)
+            result = blueprint.routes[("/api/gateways", ("GET",))]()
+        self.assertEqual(
+            [(g["version"], g["version_state"]) for g in result["gateways"]],
+            [("1.0.3", "ok"), (None, "older"), (None, "unknown"), (None, "unknown"), (None, None)])
 
 
 class EthernetGatewayPresenceTests(unittest.TestCase):

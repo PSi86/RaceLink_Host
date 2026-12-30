@@ -1071,6 +1071,8 @@ def register_api_routes(bp, ctx):
                 "last_evaluated_ts": 0.0,
                 "token": "",
                 "kind": "ethernet",
+                "version": None,  # the host itself sends here
+                "version_state": None,
             })
         return jsonify({"ok": True, "gateways": gateways})
 
