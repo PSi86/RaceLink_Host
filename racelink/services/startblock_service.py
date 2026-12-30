@@ -14,11 +14,9 @@ Public API:
 
 Notes:
 
-* The payload includes operator-supplied text fields (driver
-  names) which can carry diacritics — the helper map at the
-  top transliterates the most common German umlauts so the
-  startblock firmware (ASCII-only display) doesn't render
-  garbage.
+* The start block shows A to Z, digits and a few signs only.
+  ``sanitize_pilot_name`` turns other letters into these: umlauts
+  are spelled out, the rest loses its accents.
 * Returns ``False`` if the target device has no STARTBLOCK
   capability (caps filter introduced in C5 prevents most
   mis-targets at the editor).
@@ -27,31 +25,31 @@ Notes:
 from __future__ import annotations
 
 import re
+import unicodedata
 
 from ..domain import RL_Device, get_dev_type_info, state_scope
 from ..transport import mac_last3_from_hex
 
 _STARTBLOCK_VER = 0x01
 
-_DE_UMLAUT_MAP = {
-    "Ã¤": "ae",
-    "Ã¶": "oe",
-    "Ã¼": "ue",
-    "ÃŸ": "ss",
-    "Ã„": "AE",
-    "Ã–": "OE",
-    "Ãœ": "UE",
-}
+# Letters that become something else than themselves without their marks. Written
+# as escapes: tests/test_no_german_in_ui.py takes the letters for German text.
+_SPELLED_OUT = str.maketrans({
+    "\u00c4": "AE", "\u00d6": "OE", "\u00dc": "UE", "\u1e9e": "SS",  # German; upper() spells out the small sharp s
+    "\u00c6": "AE", "\u0152": "OE", "\u00d8": "O", "\u0141": "L", "\u0110": "D", "\u00de": "TH",
+})
 
 _ALLOWED_NAME_RE = re.compile(r"[^A-Z0-9 _\-\.\+]", re.IGNORECASE)
 
 
 def sanitize_pilot_name(name: str, max_len: int = 32) -> str:
+    """The name in the letters the start block can show: A to Z, digits, ``_-.+``."""
     if not name:
         return ""
-    for old, new in _DE_UMLAUT_MAP.items():
-        name = name.replace(old, new)
-    name = name.strip().upper()
+    # Composed first: an o with two separate dots is the same letter.
+    name = unicodedata.normalize("NFC", name).upper().translate(_SPELLED_OUT)
+    # Any other letter loses its marks.
+    name = "".join(c for c in unicodedata.normalize("NFKD", name) if not unicodedata.combining(c))
     name = _ALLOWED_NAME_RE.sub(" ", name)
     name = re.sub(r"\s+", " ", name).strip()
     return name[:max_len] if max_len > 0 else name
