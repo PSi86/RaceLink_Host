@@ -35,7 +35,7 @@ class OnlineStateTests(unittest.TestCase):
             self.radio.emit({"type": EV_STATE_CHANGED, "state_byte": state, "state_metadata_ms": 0})
 
     def test_it_stays_online_while_the_host_waits(self):
-        """One kind of gateway opens a window for the answer, the other just goes on receiving."""
+        """The gateway is back in IDLE a few ms after a message, long before the answer. After a stream it opens a window."""
         for states in ((GATEWAY_STATE_TX, GATEWAY_STATE_IDLE), (GATEWAY_STATE_TX, GATEWAY_STATE_RX_WINDOW)):
             with self.subTest(states):
                 self.dev.mark_online()

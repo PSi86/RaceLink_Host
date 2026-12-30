@@ -1853,8 +1853,9 @@ class GatewayService:
                 return
 
             if t in (EV_STATE_CHANGED, EV_STATE_REPORT):
-                # The state says nothing about an answer that is still awaited:
-                # not every gateway opens a window for it, see _answer_overdue.
+                # The state says nothing about an answer that is still awaited.
+                # The gateway is IDLE, that is receiving, a few ms after every
+                # message; only a stream opens a window. See _answer_overdue.
                 self.log_state_event(ev)
                 return
 
