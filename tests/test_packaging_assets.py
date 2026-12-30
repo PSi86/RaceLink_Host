@@ -2,6 +2,7 @@ import pathlib
 import os
 import shutil
 import tarfile
+import tempfile
 import unittest
 import zipfile
 
@@ -99,6 +100,14 @@ class PackagingAssetsTests(unittest.TestCase):
         prefix = f"{_build_backend.NAME}-{_build_backend.VERSION}"
         self.assertIn(f"{prefix}/pyproject.toml", names)
         self.assertIn(f"{prefix}/racelink/_build_backend.py", names)
+
+    def test_built_sdist_has_the_metadata_file(self):
+        """``python -m build`` refuses an sdist without PKG-INFO, and with it the release."""
+        with tempfile.TemporaryDirectory() as folder:
+            sdist = _build_backend.build_sdist(folder)
+            with tarfile.open(pathlib.Path(folder) / sdist) as archive:
+                info = archive.extractfile(f"{_build_backend.NAME}-{_build_backend.VERSION}/PKG-INFO")
+                self.assertEqual(info.read().decode("utf-8"), _build_backend._metadata_text())
 
     def test_built_wheel_excludes_build_backend(self):
         # The wheel is the deployed runtime install; the build-time backend

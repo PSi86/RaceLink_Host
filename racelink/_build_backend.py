@@ -236,17 +236,14 @@ def build_sdist(sdist_directory, config_settings=None) -> str:
     sdist_path = sdist_dir / sdist_name
     tar_buffer = io.BytesIO()
     with tarfile.open(fileobj=tar_buffer, mode="w", format=tarfile.PAX_FORMAT) as archive:
-        entries = list(_iter_sources(include_build_backend=True))
-        entries.extend(
-            [
-                (ROOT / "pyproject.toml", "pyproject.toml"),
-                (ROOT / "README.md", "README.md"),
-            ]
-        )
-        for src_path, rel_path in entries:
-            arcname = f"{NAME}-{VERSION}/{rel_path}"
-            data = src_path.read_bytes()
-            archive.addfile(_tar_info(arcname, data), io.BytesIO(data))
+        # An sdist has to have a PKG-INFO; ``python -m build`` refuses one without.
+        entries = [("PKG-INFO", _metadata_text().encode("utf-8"))]
+        for src_path, rel_path in _iter_sources(include_build_backend=True):
+            entries.append((rel_path, src_path.read_bytes()))
+        for name in ("pyproject.toml", "README.md"):
+            entries.append((name, (ROOT / name).read_bytes()))
+        for rel_path, data in entries:
+            archive.addfile(_tar_info(f"{NAME}-{VERSION}/{rel_path}", data), io.BytesIO(data))
     with sdist_path.open("wb") as file_handle:
         with gzip.GzipFile(filename="", mode="wb", fileobj=file_handle, mtime=_build_epoch()) as gzip_handle:
             gzip_handle.write(tar_buffer.getvalue())
