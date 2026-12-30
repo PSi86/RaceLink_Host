@@ -74,12 +74,19 @@ class AllStartBlocksTests(StartBlockSteps):
         self.assertEqual(self.step(self.ALL), ("degraded", "there is no start block"))
         self.assertEqual((self.a.sent, self.b.sent), ([], []))
 
+    def test_the_start_block_that_is_off_is_named(self):
+        """Its slot is also shown by one that has answered."""
+        self.start_block(self.dev_b, slot=1).name = "Start 2"
+        self.b.nodes = {}
+        self.start(self.a, self.b)
+        self.assertEqual(self.step(self.ALL), ("degraded", "no confirmation from Start 2 for slot 1"))
+
     def test_a_device_nobody_can_reach_is_not_confirmed(self):
         third = self.known(NODE_3, 3, net="net-c")
         self.start(self.a, self.b)
         result = self.host.gateway_service.send_stream(
             b"\x01", groupId=255, expected_devices=[self.dev_a, self.dev_b, third])
-        self.assertEqual(result, {"expected": 3, "acked": 2})
+        self.assertEqual(result, {"expected": 3, "acked": 2, "silent": [NODE_3]})
 
 
 class SameSlotTests(StartBlockSteps):
@@ -94,7 +101,7 @@ class SameSlotTests(StartBlockSteps):
         """The host waited for the other one only, and showed the step as done."""
         self.start(self.a)
         self.dev_a.link_online, self.second.link_online = True, False
-        self.assertEqual(self.step(self.GROUP), ("degraded", "start block Second is offline"))
+        self.assertEqual(self.step(self.GROUP), ("degraded", "no confirmation from Second for slot 1"))
         self.assertEqual(self.a.sent, [STREAM])
 
     def test_one_that_is_back_and_answers(self):

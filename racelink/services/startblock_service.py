@@ -90,27 +90,16 @@ def build_startblock_payload_v1(
     return bytes(out)
 
 
-def _plural(count: int) -> str:
-    return "" if count == 1 else "s"
-
-
 def _control_problem(result: dict) -> str | None:
     if result.get("error"):
         return str(result["error"])
     if not result["sent"]:
         return "there is no start block"
     missed = [
-        str(slot["slot"]) for slot in result["sent"]
-        if not slot["result"].get("acked") or slot["result"]["acked"] < slot["result"].get("expected", 0)
+        f"from {block['name']} for slot{'s' if len(block['slots']) > 1 else ''} {', '.join(map(str, block['slots']))}"
+        for block in result["unconfirmed"]
     ]
-    problems = []
-    if missed:
-        problems.append(f"no confirmation from the start block for slot{_plural(len(missed))} {', '.join(missed)}")
-    offline = result.get("offline")
-    if offline:
-        verb = "is" if len(offline) == 1 else "are"
-        problems.append(f"start block{_plural(len(offline))} {', '.join(offline)} {verb} offline")
-    return "; ".join(problems) or None
+    return f"no confirmation {', '.join(missed)}" if missed else None
 
 
 class StartblockService:
@@ -220,18 +209,24 @@ class StartblockService:
 
         return slot_to_dev, dev_ranges
 
-    def _still_offline(self, devices) -> list[str]:
-        """Names of these start blocks, without those that come back.
+    @staticmethod
+    def _unconfirmed(silent: dict, not_awaited: dict) -> list[dict]:
+        """The start blocks that have not confirmed, each with its slots.
 
-        A stream waits only for the ones that are online, if there are any. One
-        that is back answers all the same, a moment later.
+        Both parameters are pairs of start block and slots by address. A stream
+        waits only for the start blocks that are online, if there are any. One
+        that is back all the same answers a moment later, and is online then.
         """
         until = time.monotonic() + rf_timing.COLLECT_IDLE_TIMEOUT_S
-        while True:
-            offline = [str(dev.name or dev.addr) for dev in devices if not dev.link_online]
-            if not offline or time.monotonic() >= until:
-                return offline
+        while any(not dev.link_online for dev, _slots in not_awaited.values()) and time.monotonic() < until:
             time.sleep(0.05)
+        for addr, (dev, slots) in not_awaited.items():
+            if not dev.link_online:
+                silent.setdefault(addr, (dev, []))[1].extend(slots)
+        return [
+            {"device": addr, "name": str(dev.name or addr), "slots": sorted(slots)}
+            for addr, (dev, slots) in silent.items()
+        ]
 
     def send_startblock_control(self, *, target_device=None, target_group=None, params=None, networks=None):
         """Show the pilots on the start blocks of a device, a group, or on all.
@@ -288,7 +283,8 @@ class StartblockService:
                 for slot in range(first_slot, last_slot + 1):
                     slot_to_devs.setdefault(slot, []).append(dev)
             sent = []
-            not_awaited: dict[str, RL_Device] = {}
+            silent: dict[str, tuple[RL_Device, list[int]]] = {}
+            not_awaited: dict[str, tuple[RL_Device, list[int]]] = {}
             for slot0, callsign, racechannel in slots_0based:
                 slot1 = slot0 + 1
                 covering = slot_to_devs.get(slot1)
@@ -304,8 +300,12 @@ class StartblockService:
                     payload, groupId=group_id, expected_devices=covering,
                 )
                 sent.append({"slot": slot1, "result": outcome})
-                if outcome.get("expected", 0) < len(covering):
-                    not_awaited.update((dev.addr, dev) for dev in covering if not dev.link_online)
+                quiet = outcome.get("silent", [dev.addr for dev in covering])
+                for dev in covering:
+                    if dev.addr in quiet:
+                        silent.setdefault(dev.addr, (dev, []))[1].append(slot1)
+                    elif outcome["expected"] < len(covering) and not dev.link_online:
+                        not_awaited.setdefault(dev.addr, (dev, []))[1].append(slot1)
             return {
                 "mode": "group",
                 "groupId": group_id,
@@ -314,7 +314,7 @@ class StartblockService:
                     for (dev, first_slot, last_slot) in dev_ranges
                 ],
                 "sent": sent,
-                "offline": self._still_offline(not_awaited.values()),
+                "unconfirmed": self._unconfirmed(silent, not_awaited),
             }
 
         if target_device is not None:
@@ -329,6 +329,7 @@ class StartblockService:
 
         slot_to_dev, dev_ranges = self._build_device_slot_mapping(devices)
         sent = []
+        silent = {}
         for slot0, callsign, racechannel in slots_0based:
             slot1 = slot0 + 1
             dev = slot_to_dev.get(slot1)
@@ -336,13 +337,16 @@ class StartblockService:
                 continue
 
             payload = build_startblock_payload_v1(slot1, racechannel, callsign)
+            outcome = self.stream_service.send_stream(payload, device=dev)
             sent.append(
                 {
                     "slot": slot1,
                     "device": getattr(dev, "deviceId", getattr(dev, "mac", None)),
-                    "result": self.stream_service.send_stream(payload, device=dev),
+                    "result": outcome,
                 }
             )
+            if outcome.get("silent", True):
+                silent.setdefault(dev.addr, (dev, []))[1].append(slot1)
 
         return {
             "mode": "unicast",
@@ -355,4 +359,5 @@ class StartblockService:
                 for (dev, first_slot, last_slot) in dev_ranges
             ],
             "sent": sent,
+            "unconfirmed": self._unconfirmed(silent, {}),
         }

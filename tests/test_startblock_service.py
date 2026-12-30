@@ -6,9 +6,9 @@ from racelink.services.startblock_service import StartblockService
 
 
 class FakeStreamService:
-    def __init__(self, acked=lambda _slot: 1, expected=1):
+    def __init__(self, silent=lambda _call: ()):
         self.calls = []
-        self.acked, self.expected = acked, expected
+        self.silent = silent  # addresses that do not answer the n-th message
 
     def send_stream(self, payload, groupId=None, device=None, expected_devices=None):
         self.calls.append(
@@ -19,7 +19,9 @@ class FakeStreamService:
                 "expected_devices": expected_devices,
             }
         )
-        return {"expected": self.expected, "acked": self.acked(len(self.calls))}
+        asked = [device.addr] if device else [dev.addr for dev in expected_devices]
+        silent = [addr for addr in asked if addr in self.silent(len(self.calls))]
+        return {"expected": len(asked), "acked": len(asked) - len(silent), "silent": silent}
 
 
 class FakeRepo:
@@ -242,7 +244,7 @@ class StartblockServiceTests(unittest.TestCase):
         blocks = []
         for number in range(count):
             block = RL_Device(
-                f"AABBCCDDEE{number:02X}", RL_Dev_Type.NODE_WLED_STARTBLOCK_REV3, "SB",
+                f"AABBCCDDEE{number:02X}", RL_Dev_Type.NODE_WLED_STARTBLOCK_REV3, f"SB {number}",
                 caps=RL_Dev_Type.NODE_WLED_STARTBLOCK_REV3,
             )
             block.groupId = 7
@@ -255,17 +257,21 @@ class StartblockServiceTests(unittest.TestCase):
             with self.subTest(target):
                 self.assertIsNone(self._control(FakeStreamService(), **target)["problem"])
 
-    def test_a_missing_confirmation_names_the_slots(self):
+    def test_a_missing_confirmation_names_start_block_and_slots(self):
+        stream = FakeStreamService(lambda call: ["AABBCCDDEE00"] if call in (2, 3) else [])
         for target in ({"target_group": 7}, {}):
             with self.subTest(target):
+                stream.calls.clear()
                 self.assertEqual(
-                    self._control(FakeStreamService(acked=lambda slot: slot not in (2, 3)), slots=4, **target)["problem"],
-                    "no confirmation from the start block for slots 2, 3",
-                )
+                    self._control(stream, slots=4, **target)["problem"], "no confirmation from SB 0 for slots 2, 3")
 
-    def test_one_of_two_start_blocks_is_not_enough(self):
-        result = self._control(FakeStreamService(expected=2), slots=1, count=2, target_group=7)
-        self.assertEqual(result["problem"], "no confirmation from the start block for slot 1")
+    def test_only_the_silent_one_of_several_is_named(self):
+        stream = FakeStreamService(lambda _call: ["AABBCCDDEE01"])
+        self.assertEqual(self._control(stream, slots=1, count=2, target_group=7)["problem"],
+                         "no confirmation from SB 1 for slot 1")
+        stream = FakeStreamService(lambda call: ["AABBCCDDEE00"] if call == 1 else ["AABBCCDDEE00", "AABBCCDDEE01"])
+        self.assertEqual(self._control(stream, slots=2, count=2, target_group=7)["problem"],
+                         "no confirmation from SB 0 for slots 1, 2, from SB 1 for slot 2")
 
     def test_without_a_start_block_nothing_arrives(self):
         self.assertEqual(self._control(FakeStreamService(), count=0, target_group=7)["problem"], "there is no start block")

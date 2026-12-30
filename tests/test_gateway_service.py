@@ -330,7 +330,7 @@ class GatewayServiceTests(unittest.TestCase):
 
         result = service.send_stream(b"\x01\x02\x03", device=controller.dev, retries=0)
 
-        self.assertEqual(result, {"expected": 1, "acked": 1})
+        self.assertEqual(result, {"expected": 1, "acked": 1, "silent": []})
         self.assertEqual(
             controller.transport.sent_stream,
             [{"recv3": bytes.fromhex("DDEEFF"), "payload": b"\x01\x02\x03"}],
@@ -371,7 +371,7 @@ class GatewayServiceTests(unittest.TestCase):
         result = service.send_stream(b"\x01\x02", groupId=7, retries=2)
 
         # Only the online member is awaited, and it ACKs on the first attempt.
-        self.assertEqual(result, {"expected": 1, "acked": 1})
+        self.assertEqual(result, {"expected": 1, "acked": 1, "silent": []})
         self.assertIn(bytes.fromhex("DDEEFF"), captured["sender_filter"])
         # The offline member's last3 is never chased.
         self.assertNotIn(bytes.fromhex("334455"), captured["sender_filter"])
@@ -425,7 +425,7 @@ class GatewayServiceTests(unittest.TestCase):
                     }[target])
 
                     self.assertEqual(len(controller.transport.sent_stream), frames)
-                    self.assertEqual(result, {"expected": 1, "acked": 0})
+                    self.assertEqual((result["expected"], result["acked"], len(result["silent"])), (1, 0, 1))
 
     def test_send_stream_expected_devices_scopes_ack_set(self):
         # A group broadcast with an explicit expected_devices set waits ONLY
@@ -463,7 +463,7 @@ class GatewayServiceTests(unittest.TestCase):
             b"\x01\x02", groupId=7, retries=2, expected_devices=[startblock],
         )
 
-        self.assertEqual(result, {"expected": 1, "acked": 1})
+        self.assertEqual(result, {"expected": 1, "acked": 1, "silent": []})
         # Only the listed device is awaited; the other online member is not.
         self.assertIn(bytes.fromhex("DDEEFF"), captured["sender_filter"])
         self.assertNotIn(bytes.fromhex("334455"), captured["sender_filter"])

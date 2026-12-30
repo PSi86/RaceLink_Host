@@ -111,7 +111,7 @@ class RoutingTests(TwoNetworks):
         self.assertTrue(self.host.control_service.send_control(targetGroup=0, params=COLOUR))
         self.assertEqual((self.a.sent, self.b.sent), ([("control", 0)],) * 2)
         self.a.sent.clear(), self.b.sent.clear()
-        self.assertEqual(self.host.gateway_service.send_stream(b"\x01", groupId=0), {"expected": 2, "acked": 2})
+        self.assertEqual(self.host.gateway_service.send_stream(b"\x01", groupId=0), {"expected": 2, "acked": 2, "silent": []})
         self.assertEqual((self.a.sent, self.b.sent), ([("stream", None)],) * 2)
 
     def test_every_device(self):

@@ -10,7 +10,8 @@ expected receivers".
 Public API:
 
 * ``send_stream(payload, groupId=None, device=None,
-  retries=2, timeout_s=8.0) -> {"expected": N, "acked": M}`` —
+  retries=2, timeout_s=8.0) -> {"expected": N, "acked": M,
+  "silent": [address, ...]}`` —
   exactly one of ``groupId`` (broadcast to a group, expected
   count derived from the device repository) or ``device``
   (unicast, expected count = 1) must be set.
@@ -23,6 +24,8 @@ the idle/max-timeout fires.
 """
 
 from __future__ import annotations
+
+from typing import Any
 
 from . import rf_timing
 
@@ -40,7 +43,7 @@ class StreamService:
         retries: int = rf_timing.STREAM_MAX_ATTEMPTS - 1,
         timeout_s: float = rf_timing.STREAM_ATTEMPT_TIMEOUT_S,
         expected_devices=None,
-    ) -> dict[str, int]:
+    ) -> dict[str, Any]:
         return self.gateway_service.send_stream(
             payload,
             groupId=groupId,

@@ -35,7 +35,7 @@ import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
-from typing import Optional
+from typing import Any, Optional
 
 from ..domain import create_device, default_device_name, get_dev_type_info, state_scope
 from ..domain.group_numbers import group_exists
@@ -787,7 +787,13 @@ class GatewayService:
         retries: int = rf_timing.STREAM_MAX_ATTEMPTS - 1,
         timeout_s: float = rf_timing.STREAM_ATTEMPT_TIMEOUT_S,
         expected_devices=None,
-    ) -> dict[str, int]:
+    ) -> dict[str, Any]:
+        """Send one payload and collect the ACKs.
+
+        ``{"expected": n, "acked": n, "silent": [address, ...]}``; ``silent``
+        are the devices that were expected to answer and have not. Empty
+        without a gateway.
+        """
         if device is None and groupId is None:
             raise ValueError("sendStream requires groupId or device")
         # ``expected_devices`` (group broadcast only): the explicit set of
@@ -823,7 +829,7 @@ class GatewayService:
                     logger.warning(
                         "sendStream: not sent to %s, %s", device.addr, self.controller._no_route_hint(network_id),
                     )
-                    return {"expected": 1, "acked": 0}
+                    return {"expected": 1, "acked": 0, "silent": [device.addr]}
                 transport = self.transport
             if transport is None:
                 logger.warning("sendStream: communicator not ready")
@@ -845,18 +851,19 @@ class GatewayService:
             ]
         route_of = {dev.addr: self.controller.transport_for_device(dev.addr) for dev in pool}
         # One without a gateway gets nothing, and is not confirmed.
-        total = {"expected": sum(route not in routes for route in route_of.values()), "acked": 0}
+        unreached = [addr for addr, route in route_of.items() if route not in routes]
+        total: dict[str, Any] = {"expected": len(unreached), "acked": 0, "silent": unreached}
         for route in routes:
             part = self._stream_on(route, payload, groupId, None, retries, timeout_s, [
                 dev for dev in pool if route_of[dev.addr] is route
             ])
-            total = {key: total[key] + part.get(key, 0) for key in total}
+            total = {key: value + part[key] for key, value in total.items()}
         return total
 
     def _stream_on(
         self, transport, payload: bytes, groupId: Optional[int], device, retries: int, timeout_s: float,
         expected_devices,
-    ) -> dict[str, int]:
+    ) -> dict[str, Any]:
         """:meth:`send_stream` on one gateway."""
         self.install_transport_hooks(transport=transport)
 
@@ -916,18 +923,22 @@ class GatewayService:
         target_last3.discard(b"\xFF\xFF\xFF")
         expected = len(target_last3)
         if expected == 0:
-            return {"expected": 0, "acked": 0}
+            return {"expected": 0, "acked": 0, "silent": []}
+
+        acked: set[bytes] = set()
+
+        def outcome() -> dict[str, Any]:
+            silent = [dev.addr for dev in targets if mac_last3_from_hex(dev.addr) in target_last3 - acked]
+            return {"expected": expected, "acked": len(acked), "silent": silent}
 
         recv3 = b"\xFF\xFF\xFF" if device is None else mac_last3_from_hex(device.addr)
         if recv3 == b"\xFF\xFF\xFF" and device is not None:
-            return {"expected": expected, "acked": 0}
+            return outcome()
 
         try:
             transport.drain_events(0.0)
         except Exception:
             logger.debug("RaceLink: drain_events before send_stream raised", exc_info=True)
-
-        acked: set[bytes] = set()
 
         # Plan Phase C (revised): each retry iteration returns as soon as all
         # targets have ACKed, or after ``idle_timeout_s`` of silence on an
@@ -949,7 +960,7 @@ class GatewayService:
                 "to send to %d target(s) (recv3=%s)",
                 expected, recv3.hex().upper(),
             )
-            return {"expected": expected, "acked": 0}
+            return outcome()
         for attempt in range(max(0, int(retries)) + 1):
             remaining = target_last3 - acked
             if not remaining:
@@ -976,7 +987,7 @@ class GatewayService:
             if attempt < int(retries):
                 time.sleep(rf_timing.STREAM_RETRY_DELAY_S)
 
-        return {"expected": expected, "acked": len(acked)}
+        return outcome()
 
     def wait_rx_window(
         self,
