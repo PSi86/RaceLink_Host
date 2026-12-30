@@ -1,6 +1,8 @@
-import { defineConfig } from 'vite'
+import { defineConfig, type Plugin } from 'vite'
 import vue from '@vitejs/plugin-vue'
 import tailwindcss from '@tailwindcss/vite'
+import { createHash } from 'node:crypto'
+import { readdirSync, readFileSync } from 'node:fs'
 import { fileURLToPath, URL } from 'node:url'
 
 const FLASK_TARGET = process.env.RACELINK_FLASK_URL || 'http://127.0.0.1:5000'
@@ -21,8 +23,38 @@ const FLASK_TARGET = process.env.RACELINK_FLASK_URL || 'http://127.0.0.1:5000'
 // not being held back).
 const BUNDLE_BASE = process.env.RACELINK_BUNDLE_BASE || '/racelink/static/dist/'
 
+// A release ships the committed bundle as it is. ``sources.sha256`` beside it says
+// what it was built from; ``tests/test_page_is_built.py`` computes the same and
+// fails when the sources have changed since.
+function sourcesChecksum(): string {
+  const root = fileURLToPath(new URL('.', import.meta.url))
+  const files = ['index.html', 'package-lock.json', 'tsconfig.json', 'vite.config.ts']
+  for (const folder of ['public', 'src']) {
+    for (const entry of readdirSync(root + folder, { recursive: true, withFileTypes: true })) {
+      if (entry.isFile() && !entry.name.endsWith('.test.ts')) {
+        files.push(`${entry.parentPath}/${entry.name}`.slice(root.length).replaceAll('\\', '/'))
+      }
+    }
+  }
+  const hash = createHash('sha256')
+  for (const file of files.sort()) {
+    // Git may check out the same file with other line endings.
+    const content = readFileSync(root + file).toString('latin1').replaceAll('\r\n', '\n')
+    hash.update(`${file}\0`).update(content, 'latin1').update('\0')
+  }
+  return hash.digest('hex')
+}
+
+const writeSourcesChecksum: Plugin = {
+  name: 'racelink-sources-checksum',
+  apply: 'build',
+  generateBundle() {
+    this.emitFile({ type: 'asset', fileName: 'sources.sha256', source: `${sourcesChecksum()}\n` })
+  },
+}
+
 export default defineConfig({
-  plugins: [vue(), tailwindcss()],
+  plugins: [vue(), tailwindcss(), writeSourcesChecksum],
   base: BUNDLE_BASE,
   resolve: {
     alias: {

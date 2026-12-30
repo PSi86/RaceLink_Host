@@ -34,6 +34,9 @@ jobs:
         with:
           python-version: "3.13"
 
+      - name: Check that the built page belongs to the sources
+        run: python -m unittest tests.test_page_is_built
+
       - name: Set up Git identity
         run: |
           git config user.name "github-actions[bot]"

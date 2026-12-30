@@ -20,6 +20,12 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertIn("SOURCE_DATE_EPOCH", source)
         self.assertIn("python scripts/bump_host_version.py --version", source)
 
+    def test_release_workflow_checks_the_built_page_first(self):
+        source = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+
+        check = source.index("python -m unittest tests.test_page_is_built")
+        self.assertLess(check, source.index("python scripts/bump_host_version.py --version"))
+
     def test_release_workflow_commits_tags_and_releases_computed_version(self):
         source = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
 
