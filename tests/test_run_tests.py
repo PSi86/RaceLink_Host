@@ -45,6 +45,14 @@ class RunTestsTests(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stdout)
         self.assertRegex(done.stdout, r"SKIPPED .*no tool")
 
+    def test_the_tests_get_an_empty_home_folder(self):
+        done = self.run_with(
+            "import os\nfrom pathlib import Path\n\ndef test_a():\n"
+            f"    assert Path.home() != Path({str(Path.home())!r})\n"
+            "    assert os.listdir(Path.home()) == []\n"
+        )
+        self.assertEqual(done.returncode, 0, done.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
