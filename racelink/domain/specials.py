@@ -11,10 +11,14 @@ from .wled_palette_color_rules import WLED_PALETTE_COLOR_RULES
 from .wled_palettes import WLED_PALETTES
 
 
-# Effects that need an LED matrix show Solid on a strip, so the page does not
-# offer them. They stay in the schema, marked ``hidden``: the device table still
-# names one that runs on a node, and a preset that holds one still shows it.
-_MATRIX_EFFECTS = frozenset(effect["value"] for effect in WLED_EFFECTS if effect.get("matrix"))
+# Effects the page does not offer. Those that need an LED matrix show Solid on a
+# strip, or the next effect where the firmware is built without them (ESP32-C3).
+# A missing one is a number without an effect in WLED: the next one runs. They
+# stay in the schema, marked ``hidden``: the device table still names one that
+# runs on a node, and a preset that holds one still shows it.
+_NOT_OFFERED = frozenset(
+    effect["value"] for effect in WLED_EFFECTS if effect.get("matrix") or effect.get("missing")
+)
 
 
 def _normalize_select_options(raw_options) -> list[dict]:
@@ -104,7 +108,7 @@ def wled_effect_mode_options(*, context=None, **_kwargs) -> list[dict]:
     for entry in normalised:
         if "deterministic" not in entry:
             entry["deterministic"] = is_deterministic(entry["value"])
-        if entry["value"] in _MATRIX_EFFECTS:
+        if entry["value"] in _NOT_OFFERED:
             entry["hidden"] = True
     # Stable sort: deterministic (True) before non-deterministic (False).
     # Python's sort is stable, so within each bucket the original WLED

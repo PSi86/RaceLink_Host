@@ -141,7 +141,7 @@ class CollectEffectsTests(unittest.TestCase):
             source.mkdir()
             (source / "FX.h").write_text(fx_h, encoding="utf-8")
             (source / "FX.cpp").write_text(fx_cpp, encoding="utf-8")
-            return {idx: (label, slots) for idx, label, slots, _matrix in _collect_fx(pathlib.Path(folder))}
+            return {idx: (label, slots) for idx, label, slots, _mark in _collect_fx(pathlib.Path(folder))}
 
     def test_an_effect_with_a_comment_behind_its_number(self):
         """29 effects of WLED 16.0.1 were missing in the editor."""
@@ -174,6 +174,20 @@ class CollectEffectsTests(unittest.TestCase):
         self.assertEqual((found[202][0], found[10][0]), ("PS DripDrop", "Scan"))
         self.assertEqual(found[202][1]["custom1"]["label"], "Splash")
 
+    def test_a_number_without_an_effect_is_marked(self):
+        """WLED 16.1 has a number for "Binmap" and no effect. A node that is asked for it plays the next one."""
+        with tempfile.TemporaryDirectory() as folder:
+            source = pathlib.Path(folder, "wled00")
+            source.mkdir()
+            (source / "FX.h").write_text(
+                "#define FX_MODE_NOISEMETER 136\n#define FX_MODE_GEQ 139\n#define FX_MODE_BINMAP 142\n",
+                encoding="utf-8")
+            (source / "FX.cpp").write_text(
+                '_data_FX_MODE_NOISEMETER[] PROGMEM = "Noisemeter@Fade rate,Width;!,!;!;1v;ix=128";\n'
+                '_data_FX_MODE_GEQ[] PROGMEM = "GEQ@Fade speed;!,,Peaks;!;2f;c1=255";\n', encoding="utf-8")
+            found = {idx: (label, mark) for idx, label, _slots, mark in _collect_fx(pathlib.Path(folder))}
+        self.assertEqual(found, {136: ("Noisemeter", ""), 139: ("GEQ", "matrix"), 142: ("Binmap", "missing")})
+
     def test_every_effect_marked_as_synchronous_can_be_chosen(self):
         offered = {int(effect["value"]) for effect in WLED_EFFECTS}
         self.assertEqual(WLED_DETERMINISTIC_EFFECT_IDS - offered, set())
@@ -199,6 +213,7 @@ class MatrixEffectsTests(unittest.TestCase):
     def test_matrix_effects_are_hidden_and_keep_their_name(self):
         options = wled_effect_mode_options()
         hidden = {int(option["value"]): option["label"] for option in options if option.get("hidden")}
+        self.assertEqual(hidden.pop(142), "Binmap")  # WLED 16.1 has the number, not the effect
         self.assertEqual(len(hidden), 54)
         self.assertEqual([hidden.get(n) for n in (122, 139, 188, 198, 220)],
                          ["Scrolling Text", "GEQ", "PS Fire", "PS GEQ 2D", "Analog Clock 2D"])

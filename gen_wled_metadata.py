@@ -156,8 +156,14 @@ def _load(path: pathlib.Path) -> str:
     return path.read_text(encoding="utf-8", errors="ignore")
 
 
-def _collect_fx(wled: pathlib.Path) -> List[Tuple[int, str, Dict[str, dict], bool]]:
-    """``(id, label, slots, needs a matrix)`` of every effect, by id."""
+def _collect_fx(wled: pathlib.Path) -> List[Tuple[int, str, Dict[str, dict], str]]:
+    """``(id, label, slots, mark)`` of every effect, by id.
+
+    ``mark``: ``"matrix"`` for an effect that needs an LED matrix, ``"missing"``
+    for a number WLED defines without an effect behind it (16.1: ``BINMAP``),
+    otherwise empty. WLED registers no effect without a text. A node that is
+    asked for a missing effect plays the next one.
+    """
     fx_h = _load(wled / "wled00" / "FX.h")
     fx_cpp = _load(wled / "wled00" / "FX.cpp")
 
@@ -181,27 +187,28 @@ def _collect_fx(wled: pathlib.Path) -> List[Tuple[int, str, Dict[str, dict], boo
     empty_slots = {name: {"used": False, "label": None} for name in _ALL_SLOT_FIELDS}
 
     text_of = dict(_FX_ADD_RE.findall(fx_cpp))
-    out: List[Tuple[int, str, Dict[str, dict], bool]] = []
+    out: List[Tuple[int, str, Dict[str, dict], str]] = []
     for stem, idx in ids.items():
-        matrix = False
         text = text_of.get(stem, stem)
         if text in meta:
             label, slots, matrix = meta[text]
+            mark = "matrix" if matrix else ""
         else:
             # Fallback: human-readable from the stem (e.g. COLOR_WIPE_RANDOM -> "Color Wipe Random")
             label = " ".join(part.capitalize() for part in stem.split("_"))
             slots = dict(empty_slots)
-        out.append((idx, label, slots, matrix))
+            mark = "missing"
+        out.append((idx, label, slots, mark))
 
     out.sort(key=lambda p: p[0])
     # Deduplicate by id (keep first)
     seen: set[int] = set()
-    unique: List[Tuple[int, str, Dict[str, dict], bool]] = []
-    for idx, label, slots, matrix in out:
+    unique: List[Tuple[int, str, Dict[str, dict], str]] = []
+    for idx, label, slots, mark in out:
         if idx in seen:
             continue
         seen.add(idx)
-        unique.append((idx, label, slots, matrix))
+        unique.append((idx, label, slots, mark))
     return unique
 
 
@@ -331,13 +338,13 @@ def _emit_palette_color_rule(rule: Dict[str, object], wled: str, ts: str) -> str
     return "\n".join(lines)
 
 
-def _emit_effects(list_name: str, items: List[Tuple[int, str, Dict[str, dict], bool]], wled: str, ts: str) -> str:
+def _emit_effects(list_name: str, items: List[Tuple[int, str, Dict[str, dict], str]], wled: str, ts: str) -> str:
     lines = [_HEADER.format(wled=wled, ts=ts)]
     lines.append(f"{list_name} = [")
-    for idx, label, slots, matrix in items:
-        mark = "'matrix': True, " if matrix else ""
+    for idx, label, slots, mark in items:
+        flag = f"'{mark}': True, " if mark else ""
         lines.append(
-            f"    {{'value': '{idx}', 'label': {label!r}, {mark}'slots': {_format_slots(slots)}}},"
+            f"    {{'value': '{idx}', 'label': {label!r}, {flag}'slots': {_format_slots(slots)}}},"
         )
     lines.append("]\n")
     return "\n".join(lines)
