@@ -14,7 +14,7 @@ const DEVICE = {
   addr: 'A1B2C3000201', name: 'Arch', dev_type: 12, dev_type_name: 'WLED_Rev4', groupId: 0,
   flags: 5, configByte: 0, presetId: 0, effectId: 9, brightness: 90, dimmed: false,
   voltage_mV: 7950, node_rssi: -40, node_snr: 9, host_rssi: -40, host_snr: 9,
-  version: 14, online: true, last_seen_ts: 1, caps: 12,
+  version: '1.0', version_state: 'ok', online: true, last_seen_ts: 1, caps: 12,
 }
 
 describe('DeviceTable', () => {
@@ -37,6 +37,23 @@ describe('DeviceTable', () => {
 
   it('marks a device that is offline as well', () => {
     expect(marked({ unconfirmed: ['effectId'], online: false })).toEqual(['Effect'])
+  })
+
+  /** Text of the FW cell and whether it is marked, for a device with these fields. */
+  function firmware(version: string | null, version_state: string) {
+    useDevicesStore().devices = [{ ...DEVICE, version, version_state }] as never
+    const w = mount(DeviceTable, { global: { stubs: { SpecialsLinkButton: true } } })
+    const column = w.findAll('thead th').map((h) => h.text()).indexOf('FW')
+    const cell = w.findAll('tbody tr')[0].findAll('td')[column]
+    return [cell.text(), cell.find('.tag').exists()]
+  }
+
+  it('shows the firmware release and marks one that does not fit the host', () => {
+    expect(firmware('1.0', 'ok')).toEqual(['1.0', false])
+    expect(firmware('1.0', 'older')).toEqual(['1.0, older', true])
+    expect(firmware('1.2', 'newer')).toEqual(['1.2, newer', true])
+    expect(firmware(null, 'older')).toEqual(['before 1.0', true])
+    expect(firmware(null, 'unknown')).toEqual(['—', false])
   })
 
   it('marks nothing else', () => {

@@ -6,7 +6,7 @@ Why this exists:
 - The RotorHazard host plugin (Python) should not duplicate protocol rules.
 
 This generator extracts:
-- PROTO_VER_* constants
+- RELEASE_MINOR_BITS (how a node packs its release version into one byte)
 - DIR_* constants + helpers (make_type, type_dir, type_base, flip_dir)
 - Enums: Opcode7, RespPolicy, AckStatus, OffsetMode, TrackFxStyle, FadeMode
 - Sizes of packed structs (by summing field sizes)
@@ -293,11 +293,7 @@ def generate(header_path: pathlib.Path, out_path: pathlib.Path) -> None:
     # constants
     constants: Dict[str, int] = {}
 
-    # version + body_max
-    for k in ("PROTO_VER_MAJOR", "PROTO_VER_MINOR"):
-        v = _extract_static_u8(h, k)
-        if v is not None:
-            constants[k] = v
+    constants.update(_extract_static_u8_prefix(h, "RELEASE_"))
     bm = _extract_body_max(h)
     if bm is not None:
         constants["BODY_MAX"] = bm
@@ -337,12 +333,12 @@ def generate(header_path: pathlib.Path, out_path: pathlib.Path) -> None:
     lines.append(_py_header())
 
     # constants (sorted, but keep a few first)
-    for key in ("PROTO_VER_MAJOR", "PROTO_VER_MINOR", "BODY_MAX", "DIR_M2N", "DIR_N2M"):
+    for key in ("BODY_MAX", "DIR_M2N", "DIR_N2M"):
         if key in constants:
             lines.append(f"{key} = {constants[key]}")
     # the rest
     for key in sorted(constants.keys()):
-        if key in ("PROTO_VER_MAJOR", "PROTO_VER_MINOR", "BODY_MAX", "DIR_M2N", "DIR_N2M"):
+        if key in ("BODY_MAX", "DIR_M2N", "DIR_N2M"):
             continue
         lines.append(f"{key} = {constants[key]}")
 

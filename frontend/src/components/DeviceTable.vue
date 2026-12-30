@@ -20,6 +20,7 @@ import { apiPost } from '@/api/client'
 import { useLocate } from '@/composables/useLocate'
 import { useToast } from '@/composables/useToast'
 import type { Device, NetworkChangeNote } from '@/api/types'
+import { releaseFits, releaseHint, releaseText } from '@/utils/release'
 
 const { CONFIG_BITS, isVisible, bitOn } = useConfigDisplay()
 
@@ -257,7 +258,7 @@ const columns = computed<ColumnDef<Device, any>[]>(() => [
   columnHelper.accessor('node_snr', { header: 'Node SNR' }),
   columnHelper.accessor('host_rssi', { header: 'Host RSSI' }),
   columnHelper.accessor('host_snr', { header: 'Host SNR' }),
-  columnHelper.accessor('version', { header: 'FW' }),
+  columnHelper.accessor((d) => releaseText(d.version, d.version_state), { id: 'version', header: 'FW' }),
   columnHelper.accessor('dev_type_name', { header: 'Type' }),
   columnHelper.accessor('online', {
     header: 'Online',
@@ -451,7 +452,11 @@ function onRowSelect(addr: string, ev: Event) {
         <td>{{ row.original.node_snr }}</td>
         <td>{{ row.original.host_rssi }}</td>
         <td>{{ row.original.host_snr }}</td>
-        <td>{{ row.original.version }}</td>
+        <td :title="releaseHint(row.original.version_state)">
+          <span class="whitespace-nowrap" :class="releaseFits(row.original.version_state) ? '' : 'tag off'">
+            {{ releaseText(row.original.version, row.original.version_state) }}
+          </span>
+        </td>
         <td><SpecialsLinkButton :device="row.original" /></td>
         <td>
           <span class="tag" :class="row.original.online ? 'online' : 'off'">

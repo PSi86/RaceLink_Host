@@ -7,6 +7,7 @@ import type { GatewayBindRecord, MasterStateName, MasterSnapshot } from '@/api/t
 import StepBar from '@/components/StepBar.vue'
 import WaitBar from '@/components/WaitBar.vue'
 import { useTaskProgress } from '@/composables/useTaskProgress'
+import { releaseFits, releaseHint, releaseText } from '@/utils/release'
 import { taskSummary, taskTitle } from '@/utils/taskProgress'
 import { longestWait } from '@/utils/taskWait'
 
@@ -59,6 +60,13 @@ function pillSuffix(rec: GatewayBindRecord): string {
   return rf
 }
 
+/** The firmware, if it does not fit the host. */
+function firmwareNote(rec: GatewayBindRecord): string {
+  const m = gateways.masters[rec.ident_mac]
+  if (rec.state !== 'bound' || releaseFits(m?.gateway_version_state)) return ''
+  return `firmware ${releaseText(m?.gateway_version, m?.gateway_version_state)}`
+}
+
 function pillClass(rec: GatewayBindRecord): string {
   // Bind-state issues take priority — they're the operator's problem.
   if (rec.state === 'unbound') return 'border-red-700/60 bg-red-950/40 text-red-200'
@@ -93,6 +101,11 @@ function pillTitle(rec: GatewayBindRecord): string {
     lines.push(`RF: ${rf}`)
     const help = MASTER_STATE_HELP[rf]
     if (help) lines.push('', help)
+    const m = gateways.masters[rec.ident_mac]
+    if (m?.gateway_version_state) {
+      lines.push('', `Firmware: ${releaseText(m.gateway_version, m.gateway_version_state)}`)
+      lines.push(releaseHint(m.gateway_version_state))
+    }
   } else if (rec.state === 'conflict' && rec.conflict_fields?.length) {
     lines.push(`Differing fields: ${rec.conflict_fields.join(', ')}`)
   }
@@ -178,6 +191,7 @@ async function onRefreshState() {
       :title="pillTitle(rec)"
     >
       {{ bindLabel(rec) }}<template v-if="pillSuffix(rec)"> · {{ pillSuffix(rec) }}</template>
+      <span v-if="firmwareNote(rec)" class="text-red-200"> · {{ firmwareNote(rec) }}</span>
     </span>
     <span
       v-if="gateways.list.length === 0"

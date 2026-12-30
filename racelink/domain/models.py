@@ -51,7 +51,7 @@ class RL_Device:
         self.addr: str = addr
         self.dev_type: int = int(dev_type)
         self.name: str = name
-        self.version: int = int(version)
+        self.version: int = int(version)  # as the node reports it, see release.py
         self.caps: int = int(caps)
         self.groupId: int = int(groupId)
         # True while the node has not confirmed ``groupId``: the host has

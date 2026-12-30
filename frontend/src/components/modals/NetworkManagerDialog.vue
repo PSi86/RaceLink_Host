@@ -44,6 +44,7 @@ import { useGatewaysStore } from '@/stores/gateways'
 import { useNetworksStore } from '@/stores/networks'
 import { useToast } from '@/composables/useToast'
 import type { Channel, NetworkSummary, RfConfig, TaskSnapshot } from '@/api/types'
+import { releaseFits, releaseHint, releaseText } from '@/utils/release'
 
 const props = defineProps<{ open: boolean }>()
 const emit = defineEmits<{ (e: 'update:open', value: boolean): void }>()
@@ -147,6 +148,13 @@ const liveBindRecord = computed(() => {
   const mac = selectedNetwork.value?.gateway_mac
   if (!mac) return null
   return gateways.get(mac) ?? null
+})
+
+/** The attached gateway of the selected network, with its firmware release. */
+const liveGateway = computed(() => {
+  const mac = selectedNetwork.value?.gateway_mac
+  const m = mac ? gateways.masters[String(mac).toUpperCase()] : undefined
+  return m?.gateway_version_state ? m : null
 })
 
 const showRfDiff = computed(() => {
@@ -879,6 +887,12 @@ function close() {
               <div>
                 <div class="text-muted-foreground">Bound MAC</div>
                 <div class="font-mono">{{ selectedNetwork.gateway_mac ?? '— not bound —' }}</div>
+                <div v-if="liveGateway" :title="releaseHint(liveGateway.gateway_version_state)">
+                  Firmware
+                  <span :class="releaseFits(liveGateway.gateway_version_state) ? 'font-mono' : 'tag off'">
+                    {{ releaseText(liveGateway.gateway_version, liveGateway.gateway_version_state) }}
+                  </span>
+                </div>
               </div>
               <div>
                 <div class="text-muted-foreground">Gateway reports</div>

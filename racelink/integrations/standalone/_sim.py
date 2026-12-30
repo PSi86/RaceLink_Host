@@ -25,6 +25,7 @@ import os
 import threading
 
 from ...domain import RL_Device, RL_DeviceGroup, RL_Network
+from ...domain.release import host_release, pack_release
 from ...domain.rf_channels import channel_rf_config
 from ...transport import LP
 from ...transport.gateway_events import (
@@ -90,6 +91,7 @@ class FakeRfTransport(OffChannel):
         self._listeners: list = []
         self._tx_listeners: list = []
         self.last_discovery_had_busy_port = False
+        self.gateway_version = (*host_release(), 0)
 
     # ---- gateway state shims (constant IDLE, like EthernetTransport) ------
 
@@ -192,7 +194,8 @@ class FakeRfTransport(OffChannel):
                 continue
             self._answer({
                 "opc": LP.OPC_DEVICES, "reply": "IDENTIFY_REPLY", "mac6": mac6, "sender3": mac6[-3:],
-                "groupId": group, "caps": dev_type, "version": 14, "host_rssi": -64, "host_snr": 9,
+                "groupId": group, "caps": dev_type, "version": pack_release(*host_release()),
+                "host_rssi": -64, "host_snr": 9,
             }, delay)
             delay += 0.05
         return SendOutcome.success()
@@ -272,7 +275,7 @@ def _dev(addr, name, group_id, network_id, dev_type=_WLED, *, voltage_mV=7950,
          node_rssi=-72, node_snr=9, effectId=0, presetId=1, brightness=160,
          online=True) -> RL_Device:
     d = RL_Device(addr=addr, dev_type=dev_type, name=name, groupId=group_id,
-                  version=14, caps=dev_type, voltage_mV=voltage_mV,
+                  version=pack_release(*host_release()), caps=dev_type, voltage_mV=voltage_mV,
                   node_rssi=node_rssi, node_snr=node_snr, presetId=presetId,
                   brightness=brightness, effectId=effectId, network_id=network_id)
     d.unconfirmed = []  # as if it had reported its status

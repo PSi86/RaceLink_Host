@@ -9,6 +9,7 @@ from ..domain import (
     get_special_keys_for_caps,
     is_wled_dev_type,
 )
+from ..domain.release import describe_node
 
 
 def serialize_device(dev, *, battery_helper=None):
@@ -25,6 +26,7 @@ def serialize_device(dev, *, battery_helper=None):
     dev_type = int(getattr(dev, "dev_type", getattr(dev, "caps", 0)) or 0)
     type_info = get_dev_type_info(dev_type)
     voltage_mV = int(getattr(dev, "voltage_mV", 0) or 0)
+    version, version_state = describe_node(getattr(dev, "version", 0))
 
     data = {
         "addr": getattr(dev, "addr", None),
@@ -50,7 +52,10 @@ def serialize_device(dev, *, battery_helper=None):
         "node_snr": int(getattr(dev, "node_snr", 0) or 0),
         "host_rssi": int(getattr(dev, "host_rssi", 0) or 0),
         "host_snr": int(getattr(dev, "host_snr", 0) or 0),
-        "version": int(getattr(dev, "version", 0) or 0),
+        # The first two numbers of its release, None before 1.0.0 or if it has
+        # not reported any. The state tells the two apart, see domain/release.py.
+        "version": version,
+        "version_state": version_state,
         "caps": int(getattr(dev, "caps", dev_type) or 0),
         "dev_type_name": type_info.get("name"),
         "dev_type_caps": type_info.get("caps", []),

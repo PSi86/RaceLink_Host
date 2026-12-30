@@ -222,6 +222,9 @@ class GatewaySerialTransport(OffChannel):
         # the host triggers via a STATE_REQUEST shortly after USB connect).
         self._gateway_state_byte = GATEWAY_STATE_UNKNOWN
         self._gateway_state_metadata_ms = 0
+        #: Release of the gateway, from its STATE_REPORT. None until the first
+        #: one, empty if it came without a version (firmware before 1.0.0).
+        self.gateway_version: tuple[int, ...] | None = None
         # Set to True by ``discover_and_open`` when at least one candidate
         # port was skipped because another process held its exclusive lock.
         # Controllers use this to pick PORT_BUSY over NOT_FOUND when
@@ -1200,6 +1203,7 @@ class GatewaySerialTransport(OffChannel):
             byte 0   : state byte (one of GW_STATE_*).
             bytes 1-2: little-endian uint16 metadata (only meaningful for
                        RX_WINDOW; other states leave it 0 or omit it).
+        In EV_STATE_REPORT the version follows, see ``gateway_version``.
         """
         if not data:
             return GATEWAY_STATE_UNKNOWN, 0
@@ -1250,6 +1254,8 @@ class GatewaySerialTransport(OffChannel):
 
         if type_byte == EV_STATE_CHANGED or type_byte == EV_STATE_REPORT:
             state_byte, metadata_ms = self._parse_state_event_body(data)
+            if type_byte == EV_STATE_REPORT:
+                self.gateway_version = tuple(data[3:6]) if len(data) >= 6 else ()
             self._update_gateway_state(state_byte, metadata_ms)
             ev = {
                 "type": type_byte,

@@ -10,6 +10,10 @@ export type MasterStateName =
   | 'ERROR'
   | 'UNKNOWN'
 
+/** Whether a firmware is made for this host: the first two numbers of the
+ *  release are the same. ``unknown``: it has not been reported yet. */
+export type ReleaseState = 'ok' | 'older' | 'newer' | 'unknown'
+
 export interface MasterSnapshot {
   state: MasterStateName | string
   state_byte?: number
@@ -22,6 +26,10 @@ export interface MasterSnapshot {
   // transition to the multi-network UI (Stage 4).
   network_id?: string
   name?: string
+  /** Release of the gateway of this network, ``null`` before 1.0.0. The state
+   *  is ``null`` while no gateway is attached. */
+  gateway_version?: string | null
+  gateway_version_state?: ReleaseState | null
 }
 
 /** Multi-network ``master`` payload (Stage 2 Part 4). Emitted by
@@ -206,7 +214,9 @@ export interface Device {
   node_snr: number
   host_rssi: number
   host_snr: number
-  version: number
+  /** First two numbers of the firmware release, ``null`` before 1.0.0. */
+  version: string | null
+  version_state: ReleaseState
   online: boolean
   last_seen_ts: number
   last_ack?: string | null

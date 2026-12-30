@@ -38,6 +38,7 @@ except Exception:  # pragma: no cover
         # swallow-ok: no queue impl available -> callers handle None
         _RLQueue = None
 
+from ..domain.release import describe_gateway
 from ..transport import (
     EV_ERROR,
     EV_STATE_CHANGED,
@@ -269,6 +270,31 @@ class MasterStateMap:
                 logger.exception("MasterStateMap broadcast raised")
         return _bcast
 
+    def broadcast(self) -> None:
+        self._broadcast("master", self.snapshot())
+
+    def _gateway_releases(self) -> dict[str, tuple[Optional[str], str]]:
+        """Network id -> release of the gateway that is attached for it now.
+
+        Read from the gateways and not kept in the slots: an unbound gateway
+        writes into the slot of the default network, and a slot stays as it is
+        when its gateway is unplugged.
+        """
+        try:
+            attached = {
+                str(t.ident_mac or "").upper(): describe_gateway(t.gateway_version)
+                for t in list(getattr(self._controller, "transports", None) or ())
+                if hasattr(t, "gateway_version")
+            }
+            return {
+                str(net.id): attached[mac]
+                for net in (self._controller.network_repository.list() if attached else ())
+                if (mac := str(net.gateway_mac or "").upper()) in attached
+            }
+        except Exception:
+            logger.debug("MasterStateMap: gateway releases not readable", exc_info=True)
+            return {}
+
     def snapshot(self) -> dict:
         """Return ``{networks: [...], default_network_id: "..."}``.
 
@@ -276,11 +302,14 @@ class MasterStateMap:
         persisted network gets a row (even if untouched by events); any
         state slot that exists in the map but is missing from the repo
         is appended afterwards. Each row carries the regular
-        :class:`MasterState` fields plus ``network_id`` and ``name``.
+        :class:`MasterState` fields plus ``network_id`` and ``name``, and the
+        release of the gateway in ``gateway_version`` and
+        ``gateway_version_state`` (both None without a gateway).
         """
         with self._lock:
             networks_meta: list[tuple[str, str]] = []
             seen_ids: set[str] = set()
+            releases = self._gateway_releases()
             if self._controller is not None:
                 try:
                     for net in self._controller.network_repository.list():
@@ -314,6 +343,8 @@ class MasterStateMap:
                 snap = state.snapshot()
                 snap["network_id"] = nid
                 snap["name"] = name
+                snap["gateway_version"], snap["gateway_version_state"] = releases.get(
+                    nid, (None, None))
                 rows.append(snap)
             return {
                 "default_network_id": self._default_network_id,
@@ -566,6 +597,11 @@ class SSEBridge:
             # unchanged.
             target = self.masters.for_gateway(ev.get("gateway_id"))
             target.apply_gateway_state(state_byte, metadata_ms, source_event=source)
+            if event_type == EV_STATE_REPORT:
+                # It also brings the gateway's version, which is no part of the
+                # slot: a gateway that returns with new firmware and the same
+                # state would not be told.
+                self.masters.broadcast()
             if self._task_is_running() and state_byte == GATEWAY_STATE_RX_WINDOW:
                 snap = self._task_snapshot() or {}
                 self._task_update(rx_window_events=int(snap.get("rx_window_events", 0)) + 1)

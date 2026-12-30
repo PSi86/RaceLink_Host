@@ -48,6 +48,7 @@ from ..domain.network_boundary import (
 )
 from ..domain.node_cfg_file import load_node_cfg
 from ..domain.node_config import OPT_FORGET_MASTER, OPT_FORGET_MASTER_OLD, serialize_node_config_schema
+from ..domain.release import describe_gateway
 from ..services.config_backup_service import ConfigBackupError
 from ..services import OTAWorkflowService, SpecialsService
 from ..services.group_change_gate import CHANGE_REFUSED
@@ -1024,6 +1025,16 @@ def register_api_routes(bp, ctx):
         if bind_service is not None:
             snap = bind_service.snapshot()
             gateways = list(snap.get("gateways", []) or [])
+        attached = {
+            str(getattr(t, "ident_mac", "") or "").upper(): getattr(t, "gateway_version", None)
+            for t in (getattr(rl, "transports", None) or [])
+        }
+        gateways = [
+            {**record, "version": version, "version_state": state}
+            for record in gateways
+            for version, state in [describe_gateway(
+                attached.get(str(record.get("ident_mac") or "").upper()))]
+        ]
 
         # Surface attached Ethernet transports as ready "gateways" so the
         # WebUI's per-gateway status bar renders a pill for them just like an
