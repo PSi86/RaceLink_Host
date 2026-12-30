@@ -164,6 +164,17 @@ function effectLabel(effectId: number | null | undefined): string {
   return effectNameById.value.get(id) ?? `#${id}`
 }
 
+// Colours and presets have no answer: what was sent counts when the device
+// reports it. The mark stands behind a non-breaking space, so that it stays in
+// one line with its value.
+const NOT_CONFIRMED =
+  'Not confirmed. The device has not reported this since it was sent, or since '
+  + 'the device or the host was started. Get Status asks for it.'
+
+function notConfirmed(dev: Device, field: 'flags' | 'effectId' | 'brightness'): boolean {
+  return dev.unconfirmed?.includes(field) ?? false
+}
+
 // ---- Flag bits (must match ``racelink/domain/flags.py``) ----
 const RL_FLAG_POWER_ON = 0x01
 const RL_FLAG_ARM_ON_SYNC = 0x02
@@ -396,7 +407,7 @@ function onRowSelect(addr: string, ev: Event) {
           </span>
           <span class="text-muted-foreground" style="margin-left: 6px">
             {{ flagsLabel(row.original.flags) }} ({{ hex2(row.original.flags) }})
-          </span>
+          </span><template v-if="notConfirmed(row.original, 'flags')">&nbsp;<span class="tag" :title="NOT_CONFIRMED">?</span></template>
         </td>
         <td :title="configCell(row.original.configByte).hiddenTooltip">
           <div
@@ -415,9 +426,11 @@ function onRowSelect(addr: string, ev: Event) {
           </div>
           <span v-else class="text-muted-foreground">—</span>
         </td>
-        <td>{{ effectLabel(row.original.effectId) }}</td>
         <td>
-          {{ row.original.brightness }}
+          {{ effectLabel(row.original.effectId) }}<template v-if="notConfirmed(row.original, 'effectId')">&nbsp;<span class="tag" :title="NOT_CONFIRMED">?</span></template>
+        </td>
+        <td>
+          {{ row.original.brightness }}<template v-if="notConfirmed(row.original, 'brightness')">&nbsp;<span class="tag" :title="NOT_CONFIRMED">?</span></template>
           <span
             v-if="row.original.dimmed"
             class="tag off"

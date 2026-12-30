@@ -11,6 +11,7 @@ import types
 import unittest
 from unittest import mock
 
+from racelink.domain import RL_Device
 from racelink.domain.flags import RL_FLAG_DIMMED
 from racelink.services import dimming_watch
 from racelink.services.dimming_watch import DimmingWatch
@@ -48,7 +49,7 @@ class DimmingRadio(radio_tests.Radio):
 
     def send_control(self, *, recv3, group_id, flags, **_fields):
         for mac, group in self.nodes.items():
-            if group == group_id and not self.deaf and not flags & 0x40:
+            if group_id in (group, 255) and not self.deaf and not flags & 0x40:
                 if flags & 0x02:
                     self.armed.add(mac)
                 else:
@@ -143,6 +144,14 @@ class WithARealHost(radio_tests.HostWithRadio):
         self.host.control_service.send_control(targetGroup=1, params=COLOUR)
         self.settled(False, False)
 
+    def test_a_colour_for_all_groups_ends_it(self):
+        """They stayed "dimmed" in the list, the message was noted on no device."""
+        self.fade(50, 1, 2)
+        self.settled(True, True)
+        self.host.control_service.send_control(targetGroup=255, params=COLOUR)
+        self.assertEqual((self.dev.dimmed, self.other.dimmed), (None, None))
+        self.settled(False, False)
+
     def test_colours_without_a_fade_ask_nothing(self):
         self.host.control_service.send_control(targetGroup=1, params=COLOUR)
         self.host.control_service.send_control(targetGroup=1, params={**COLOUR, "arm_on_sync": True})
@@ -202,7 +211,7 @@ class WhenItAsksTests(unittest.TestCase):
 
     def setUp(self):
         self.now = 1000.0
-        self.dev = types.SimpleNamespace(addr=NODE_1, groupId=1, dimmed=False)
+        self.dev = RL_Device(addr=NODE_1, dev_type=4, name="n", groupId=1)
         self.transport = types.SimpleNamespace(ident_mac=GW_A)
         self.busy = {"task": False, "scene": False, "race": False}
         self.controller = types.SimpleNamespace(

@@ -1,4 +1,11 @@
-"""Keeps "dimmed" in the device list true.
+"""Keeps what the device list says about the light of a device true.
+
+**Effect and brightness.** Colours and presets have no answer. The device keeps
+track of what was sent and not reported since (``RL_Device.unconfirmed``); the
+watch tells it about the SYNC that fires an armed colour, and tells the page. It
+does not ask the devices for this.
+
+**Dimmed.**
 
 A global fade, a colour that ends the dimming, and the SYNC that fires an armed
 one have no answer. After such a message the host does not know whether a node
@@ -83,7 +90,10 @@ class DimmingWatch:
                 self._unknown(dev, duration_ms / 1000)
 
     def colour_sent(self, dev, flags: int) -> None:
-        """A colour went to this device, or lies armed there until the next SYNC."""
+        """A colour went to this device, or lies armed there until the next SYNC.
+
+        This and the next methods are about the dimming.
+        """
         mac = str(dev.addr or "").upper()
         if flags & RL_FLAG_ARM_ON_SYNC:
             self._armed.pop(mac, None)
@@ -105,11 +115,26 @@ class DimmingWatch:
         self._armed_at = float("-inf")
         for dev in self._devices_on(transport):
             mac = str(dev.addr or "").upper()
+            if dev.armed_colour_fired(self._offset_s.get(mac, 0)):
+                self.page_has_news()
             with_offset = self._armed.pop(mac, None)
             if with_offset is not None and dev.dimmed is not False:
                 self._unknown(dev, self._offset_s.get(mac, 0) if with_offset else 0)
 
-    # ---- asking ---------------------------------------------------------
+    # ---- telling the page and asking ------------------------------------
+
+    def page_has_news(self) -> None:
+        """The list of devices looks different. The page is told once for all
+        devices of a message."""
+        with self._lock:
+            self._tell_page = True
+            self._start()
+
+    def _start(self) -> None:
+        """``_lock`` must be held."""
+        if self._thread is None and not self._stop.is_set():
+            self._thread = threading.Thread(target=self._run, name="rl-dimming-watch", daemon=True)
+            self._thread.start()
 
     def _unknown(self, dev, over_in_s: float) -> None:
         news, dev.dimmed = dev.dimmed is not None, None
@@ -120,9 +145,7 @@ class DimmingWatch:
         with self._lock:
             self._due[ident] = max(self._due.get(ident, 0), self._clock() + over_in_s + SETTLE_S)
             self._tell_page |= news
-            if self._thread is None:
-                self._thread = threading.Thread(target=self._run, name="rl-dimming-watch", daemon=True)
-                self._thread.start()
+            self._start()
 
     def _run(self) -> None:
         while not self._stop.wait(POLL_S):

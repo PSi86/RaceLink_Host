@@ -791,6 +791,7 @@ class RaceLink_Host:
                     caps=int(dev_type or 0),
                     flags=int(flags) & 0xFF,
                     presetId=int(preset_id) & 0xFF,
+                    effectId=int(device.get("effectId", 0) or 0) & 0xFF,
                     brightness=brightness & 0xFF,
                     specials=special_state,
                 )

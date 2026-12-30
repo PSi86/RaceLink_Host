@@ -302,6 +302,7 @@ class ControlAdvBuilderTests(unittest.TestCase):
 class ControlServiceTests(unittest.TestCase):
     def test_service_calls_transport_with_kwargs(self):
         # Local import to avoid top-level dependency on controller module in this test file.
+        from racelink.domain import RL_Device
         from racelink.services.control_service import ControlService
 
         calls = []
@@ -315,15 +316,10 @@ class ControlServiceTests(unittest.TestCase):
                 self.transport = _FakeTransport()
                 self.device_repository = type("Repo", (), {"list": staticmethod(lambda: [])})()
 
-        class _Dev:
-            addr = "AABBCCDDEEFF"
-            groupId = 7
-            number_in_node = 7
-
         ctrl = _FakeController()
         svc = ControlService(ctrl, None)
         ok = svc.send_control(
-            targetDevice=_Dev(),
+            targetDevice=RL_Device(addr="AABBCCDDEEFF", dev_type=4, name="n", groupId=7),
             params={
                 "mode": 5,
                 "speed": 200,

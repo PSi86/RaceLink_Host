@@ -13,6 +13,7 @@ import os
 import tempfile
 import unittest
 
+from racelink.domain import RL_Device
 from racelink.services.control_service import ControlService
 from racelink.services.rl_presets_service import RLPresetsService
 
@@ -38,19 +39,8 @@ class _FakeController:
         self.rl_presets_service = rl_presets_service
 
 
-class _Dev:
-    def __init__(self, addr="AABBCCDDEEFF", group_id=7):
-        self.addr = addr
-        self.groupId = group_id
-        self.number_in_node = group_id
-        self.flags = 0
-        self.presetId = 0
-        # ``effectId`` is the active WLED segment mode (set by
-        # STATUS_REPLY or — iteration 9 — optimistically by
-        # ``send_control``). Mirrors the field on the production
-        # ``RL_Device`` DTO so tests can assert against it.
-        self.effectId = 0
-        self.brightness = 0
+def _Dev(addr="AABBCCDDEEFF", group_id=7):
+    return RL_Device(addr=addr, dev_type=4, name=addr, groupId=group_id, flags=0, presetId=0, brightness=0)
 
 
 class SendRlPresetByIdTests(unittest.TestCase):

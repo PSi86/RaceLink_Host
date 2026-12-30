@@ -8,6 +8,7 @@ import tempfile
 import types
 import unittest
 
+from racelink.domain import RL_Device
 from racelink.domain.flags import build_flags_byte
 from racelink.services.control_service import ControlService
 from racelink.services.dimming_watch import DimmingWatch
@@ -145,8 +146,8 @@ class PlanTests(unittest.TestCase):
             group_repository=types.SimpleNamespace(list=lambda: []),
             device_repository=types.SimpleNamespace(list=lambda: [device]))
         controller.dimming_watch = DimmingWatch(controller, None)
-        device = types.SimpleNamespace(addr="AABBCCDDEEFF", groupId=1, flags=0, brightness=0,
-                                       effectId=0, presetId=0, dimmed=True, network_id=None)
+        device = RL_Device(addr="AABBCCDDEEFF", dev_type=4, name="n", groupId=1, flags=0, brightness=0)
+        device.dimmed = True
         service = ControlService(controller, None)
         service.send_control(**op.payload)
         service.send_wled_preset(targetGroup=1, params={"presetId": 1, "keep_dimming": True})

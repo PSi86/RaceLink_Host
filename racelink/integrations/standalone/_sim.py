@@ -275,6 +275,7 @@ def _dev(addr, name, group_id, network_id, dev_type=_WLED, *, voltage_mV=7950,
                   version=14, caps=dev_type, voltage_mV=voltage_mV,
                   node_rssi=node_rssi, node_snr=node_snr, presetId=presetId,
                   brightness=brightness, effectId=effectId, network_id=network_id)
+    d.unconfirmed = []  # as if it had reported its status
     if online:
         d.mark_online()
     else:

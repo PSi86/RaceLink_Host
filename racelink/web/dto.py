@@ -40,6 +40,9 @@ def serialize_device(dev, *, battery_helper=None):
         "presetId": int(getattr(dev, "presetId", 0) or 0),
         "effectId": int(getattr(dev, "effectId", 0) or 0),
         "brightness": int(getattr(dev, "brightness", 0) or 0),
+        # Those of the three above that were sent and that the node has not
+        # reported since: "flags", "effectId", "brightness".
+        "unconfirmed": list(getattr(dev, "unconfirmed", None) or ()),
         "dimmed": getattr(dev, "dimmed", False),
         "specials": dict(getattr(dev, "specials", {}) or {}),
         "voltage_mV": voltage_mV,

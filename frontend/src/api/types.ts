@@ -195,6 +195,9 @@ export interface Device {
   presetId: number
   effectId: number
   brightness: number
+  /** Those of ``flags``, ``effectId`` and ``brightness`` that were sent and that
+   *  the node has not reported since. No colour and no preset has an answer. */
+  unconfirmed?: string[]
   /** Whether a global fade dims the node, as its last status said. ``null``
    *  after a message that may have changed it. */
   dimmed?: boolean | null

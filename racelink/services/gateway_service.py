@@ -1995,6 +1995,8 @@ class GatewayService:
                             ev.get("host_rssi"),
                             ev.get("host_snr"),
                         )
+                        if not ev.get("groupId"):
+                            dev.look_unknown()  # nodes lose their group with a restart
                         # Bind the device to the network of the gateway that
                         # just heard it. Without a binding an RF-discovered
                         # device keeps network_id=None, so on a multi-gateway

@@ -20,7 +20,7 @@ import logging
 from typing import Optional
 
 from ..domain import USER_FLAG_KEYS, build_flags_byte
-from ..domain.flags import RL_FLAG_ARM_ON_SYNC, RL_FLAGS_STATE_MASK
+from ..domain.flags import RL_FLAG_ARM_ON_SYNC
 from ..transport import mac_last3_from_hex
 from ..transport.broadcast_fanout import (
     FanoutResult,
@@ -164,16 +164,31 @@ class ControlService:
 
         return ok, reached
 
-    def _note_flags_sent(self, device, flags: int, *, can_wait: bool = True) -> None:
-        """Mirror the flags of a colour message onto the device it went to.
-
-        ``can_wait``: whether the node arms the message if it says so. It does
-        not with a WLED preset, that is applied at once.
-        """
-        device.flags = int(flags) & RL_FLAGS_STATE_MASK
+    def _tell_watch(self, device, flags: int, *, news: bool) -> None:
+        """A colour or a preset went to this device. ``news``: the list of
+        devices looks different now."""
         watch = getattr(self.controller, "dimming_watch", None)
         if watch is not None:
-            watch.colour_sent(device, int(flags) if can_wait else int(flags) & ~RL_FLAG_ARM_ON_SYNC)
+            watch.colour_sent(device, int(flags))
+            if news:
+                watch.page_has_news()
+
+    def _preset_was_sent(self, device, flags: int, preset_id: int, brightness: int) -> None:
+        news = device.preset_sent(flags, preset_id, brightness)
+        # The node applies a preset at once, also if the flags say "armed".
+        self._tell_watch(device, int(flags) & ~RL_FLAG_ARM_ON_SYNC, news=news)
+
+    def _offset_was_sent(self, device, mode, params: dict) -> None:
+        watch = getattr(self.controller, "dimming_watch", None)
+        if watch is not None:
+            watch.offset_sent(device, mode, params)
+
+    def _members(self, group_id: int, reached):
+        """The devices a message for ``group_id`` went to; 255 are all."""
+        return [
+            device for device in self.controller.device_repository.list()
+            if group_id in (255, int(getattr(device, "groupId", 0) or 0) & 0xFF) and reached(device)
+        ]
 
     @staticmethod
     def _coerce_preset_values(flags, preset_id, brightness, *, fallback=None):
@@ -183,85 +198,16 @@ class ControlService:
             brightness = fallback.brightness if brightness is None else brightness
         return int(flags) & 0xFF, int(preset_id) & 0xFF, int(brightness) & 0xFF
 
-    def _update_group_preset_cache(self, group_id: int, flags: int, preset_id: int, brightness: int, *, reached) -> None:
-        for device in self.controller.device_repository.list():
-            try:
-                if (int(getattr(device, "groupId", 0)) & 0xFF) != group_id or not reached(device):
-                    continue
-                self._note_flags_sent(device, flags, can_wait=False)
-                device.presetId = preset_id
-                device.brightness = brightness
-            except Exception:
-                # swallow-ok: bulk cache update keeps going on the
-                # remaining devices. Per-device failure here means
-                # malformed groupId / non-int field — a data quality
-                # issue worth diagnosing, so debug-log with traceback
-                # rather than silently dropping (B5).
-                logger.debug(
-                    "group-preset cache update skipped device %r",
-                    getattr(device, "addr", "?"),
-                    exc_info=True,
-                )
-                continue
+    def _colour_was_sent(self, device, flags: int, fields: dict) -> None:
+        """Note on the device what the gateway has just sent.
 
-    def _apply_control_locally(self, dev, *, flags: int, params: dict, brightness_val: int, brightness_present: bool) -> None:
-        """Mirror what we just told the device onto the local DTO so the
-        device-table renders the new state immediately.
-
-        Iteration 9: ``OPC_CONTROL`` is RESP_NONE on the wire (per
-        ``racelink_proto_auto.py::RULES``), so nothing confirms it. The
-        just-sent fields are mirrored here as soon as the gateway has
-        sent the message, and only then. The
-        symmetric eager-update for ``OPC_PRESET`` lives in
-        ``send_device_preset`` / ``_update_group_preset_cache``.
-
-        ``presetId`` is intentionally NOT touched — it's the host's
-        "last preset id I asked the device to apply" tracker. The
-        ``send_rl_preset_by_id`` path stamps it separately with the
-        applied RL-preset id; raw ``send_control`` callers (e.g. scene
-        ``rl_effect`` actions) shouldn't overwrite that.
+        Nothing confirms an OPC_CONTROL, so the device list marks the values
+        until the next status (``RL_Device.unconfirmed``). ``presetId`` stays
+        as it is: it says which preset the host asked for last, and
+        ``send_rl_preset_by_id`` sets it.
         """
-        try:
-            self._note_flags_sent(dev, flags)
-            mode = params.get("mode")
-            if mode is not None:
-                dev.effectId = int(mode) & 0xFF
-            # Brightness only mirrors when the wire frame actually
-            # carried a brightness byte (HAS_BRI). Otherwise the prior
-            # device brightness stays — matches the "absent fields keep
-            # their previous value" semantic of OPC_CONTROL's fieldMask.
-            if brightness_present:
-                dev.brightness = int(brightness_val) & 0xFF
-        except Exception:
-            # swallow-ok: best-effort cache mirror — wire send already
-            # succeeded, this just keeps the UI in sync. A failure here
-            # (malformed dev field) is worth a debug log so a recurring
-            # data-quality issue surfaces.
-            logger.debug(
-                "_apply_control_locally skipped on dev %r",
-                getattr(dev, "addr", "?"),
-                exc_info=True,
-            )
-
-    def _update_group_control_cache(self, group_id: int, *, flags: int, params: dict, brightness_val: int, brightness_present: bool, reached) -> None:
-        for device in self.controller.device_repository.list():
-            try:
-                if (int(getattr(device, "groupId", 0)) & 0xFF) != group_id or not reached(device):
-                    continue
-            except Exception:
-                logger.debug(
-                    "group-control cache filter skipped device %r",
-                    getattr(device, "addr", "?"),
-                    exc_info=True,
-                )
-                continue
-            self._apply_control_locally(
-                device,
-                flags=flags,
-                params=params,
-                brightness_val=brightness_val,
-                brightness_present=brightness_present,
-            )
+        news = device.colour_sent(flags, effectId=fields.get("mode"), brightness=fields.get("brightness"))
+        self._tell_watch(device, flags, news=news)
 
     def send_device_indicate(self, target_device, indicator_type: int, duration_sec: int) -> bool:
         """Send OPC_INDICATE to a single node (receiver = last3 of target_device.addr).
@@ -324,9 +270,7 @@ class ControlService:
         ), "sendDevicePreset"):
             return False
 
-        self._note_flags_sent(target_device, flags_b, can_wait=False)
-        target_device.presetId = preset_b
-        target_device.brightness = brightness_b
+        self._preset_was_sent(target_device, flags_b, preset_b, brightness_b)
         logger.debug(
             "RL: Updated Device %s: flags=0x%02X presetId=%d brightness=%d",
             target_device.addr,
@@ -372,9 +316,8 @@ class ControlService:
             target=target,
             context="sendGroupPreset",
         )
-        self._update_group_preset_cache(
-            group_b, flags_b, preset_b, brightness_b, reached=reached,
-        )
+        for device in self._members(group_b, reached):
+            self._preset_was_sent(device, flags_b, preset_b, brightness_b)
         return ok
 
     def send_wled_preset(self, *, targetDevice=None, targetGroup=None, params=None,
@@ -464,11 +407,8 @@ class ControlService:
                 target=target,
                 context="sendOffset",
             )
-            watch = getattr(self.controller, "dimming_watch", None)
-            if watch is not None:
-                for device in self.controller.device_repository.list():
-                    if group_b in (255, device.groupId) and reached(device):
-                        watch.offset_sent(device, mode, mode_params)
+            for device in self._members(group_b, reached):
+                self._offset_was_sent(device, mode, mode_params)
             return ok
         if targetDevice is not None:
             transport = self._transport_for_device_send(targetDevice, "sendOffset")
@@ -476,10 +416,13 @@ class ControlService:
                 return False
             recv3 = mac_last3_from_hex(targetDevice.addr)
             group_b = int(targetDevice.number_in_node) & 0xFF
-            return self._send(lambda: transport.send_offset(
+            if not self._send(lambda: transport.send_offset(
                 recv3=recv3, group_id=group_b,
                 mode=mode, **mode_params,
-            ), "sendOffset")
+            ), "sendOffset"):
+                return False
+            self._offset_was_sent(targetDevice, mode, mode_params)
+            return True
         return False
 
     def send_rl_preset_by_id(
@@ -629,8 +572,6 @@ class ControlService:
             if key in params and params[key] is not None:
                 ctrl_kwargs[key] = tuple(int(c) & 0xFF for c in params[key])
 
-        brightness_present = brightness is not None
-
         if targetGroup is not None:
             group_b = int(targetGroup) & 0xFF
             ok, reached = self._send_to_group(
@@ -644,14 +585,8 @@ class ControlService:
                 target=target,
                 context="sendControl",
             )
-            self._update_group_control_cache(
-                group_b,
-                flags=flags,
-                params=params,
-                brightness_val=brightness_val,
-                brightness_present=brightness_present,
-                reached=reached,
-            )
+            for device in self._members(group_b, reached):
+                self._colour_was_sent(device, flags, ctrl_kwargs)
             return ok
         if targetDevice is not None:
             transport = self._transport_for_device_send(targetDevice, "sendControl")
@@ -666,13 +601,7 @@ class ControlService:
                 **ctrl_kwargs,
             ), "sendControl"):
                 return False
-            self._apply_control_locally(
-                targetDevice,
-                flags=flags,
-                params=params,
-                brightness_val=brightness_val,
-                brightness_present=brightness_present,
-            )
+            self._colour_was_sent(targetDevice, flags, ctrl_kwargs)
             logger.debug(
                 "RL: Sent CONTROL to %s: flags=0x%02X fields=%s",
                 targetDevice.addr,

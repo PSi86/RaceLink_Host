@@ -7,7 +7,13 @@ import uuid
 from typing import Optional
 
 from .device_types import RL_FLAG_POWER_ON
-from .flags import RL_FLAG_DIMMED, RL_FLAGS_STATE_MASK
+from .flags import RL_FLAG_ARM_ON_SYNC, RL_FLAG_DIMMED, RL_FLAG_OFFSET_MODE, RL_FLAGS_STATE_MASK
+
+#: What a colour or a preset changes on a node. Neither has an answer, so only
+#: the next status says what came of it.
+LOOK = ("flags", "effectId", "brightness")
+#: A node applies a colour with an offset at most this much later than reckoned.
+LOOK_MARGIN_S = 0.2
 
 
 def default_device_name(mac: str) -> str:
@@ -87,6 +93,13 @@ class RL_Device:
         #          was carried in the same wire byte as presetId before the
         #          2026-04-25 rename, but the semantics differ).
         self.flags: int = int(flags) & RL_FLAGS_STATE_MASK
+        # Those of LOOK that were sent since the node last reported them, or that
+        # it has not reported at all since the host started. The page marks them.
+        self.unconfirmed: list[str] = list(LOOK)
+        # What an armed colour brings with the next SYNC, ``None`` if there is
+        # none. Until ``look_settles_ts`` a status can still be from before it.
+        self.armed_look: Optional[dict] = None
+        self.look_settles_ts: float = 0.0
         # Whether a global fade dims the node, as its last status said. ``None``
         # after a message that may have changed it (services/dimming_watch.py).
         self.dimmed: Optional[bool] = False
@@ -126,6 +139,58 @@ class RL_Device:
         self.group_pending = False
         self.foreign_group = None
 
+    def colour_sent(self, flags: int, **look: Optional[int]) -> bool:
+        """A colour went out (OPC_CONTROL), with those of LOOK it carries.
+
+        Like this one, the methods below return whether the list of devices
+        looks different now.
+        """
+        look = {name: int(value) & 0xFF for name, value in look.items() if value is not None}
+        shown_flags = int(flags) & RL_FLAGS_STATE_MASK
+        self.look_settles_ts = 0.0
+        if flags & RL_FLAG_ARM_ON_SYNC:
+            self.armed_look = {**look, "offset": bool(flags & RL_FLAG_OFFSET_MODE)}
+            return self._look_sent(flags=shown_flags)
+        self.armed_look = None
+        return self._look_sent(flags=shown_flags, **look)
+
+    def preset_sent(self, flags: int, preset_id: int, brightness: int) -> bool:
+        """A preset stored in WLED was called. Only the node knows its effect.
+        An armed colour stays armed."""
+        self.presetId = int(preset_id) & 0xFF
+        return self._look_sent(
+            flags=int(flags) & RL_FLAGS_STATE_MASK, effectId=None, brightness=int(brightness) & 0xFF)
+
+    def armed_colour_fired(self, offset_s: float = 0.0) -> bool:
+        """The SYNC went out that an armed colour waits for. ``offset_s``: how
+        much later the node applies a colour with an offset."""
+        armed, self.armed_look = self.armed_look, None
+        if armed is None:
+            return False
+        if armed.pop("offset") and offset_s > 0:
+            self.look_settles_ts = time.time() + offset_s + LOOK_MARGIN_S
+        return self._look_sent(**armed)
+
+    def look_unknown(self) -> bool:
+        """The node was restarted and shows its start colour."""
+        self.armed_look, self.look_settles_ts = None, 0.0
+        return self._look_sent(**dict.fromkeys(LOOK))
+
+    def _look_sent(self, **look: Optional[int]) -> bool:
+        """``None``: the value changes, the host cannot tell to what."""
+        news = False
+        for name, value in look.items():
+            if value is not None:
+                if value == getattr(self, name):
+                    continue  # right whether the node has heard it or not
+                setattr(self, name, value)
+                news = True
+            # After the value: a status that comes in between wins as a whole.
+            if name not in self.unconfirmed:
+                self.unconfirmed = [*self.unconfirmed, name]
+                news = True
+        return news
+
     def update_from_identify(self, version, dev_type, groupId, mac6_bytes, host_rssi=None, host_snr=None):
         self.version = int(version) if version is not None else self.version
         if dev_type is not None:
@@ -156,9 +221,14 @@ class RL_Device:
         # (semantics shift to active segment mode index). presetId is no
         # longer touched by status; it remains the host-tracked "what preset
         # have I told this device to load".
+        if time.time() >= self.look_settles_ts:
+            reported = {"flags": flags, "effectId": effectId, "brightness": brightness}
+            self.unconfirmed = [name for name in self.unconfirmed if reported[name] is None]
         if flags is not None:
             self.flags = int(flags) & RL_FLAGS_STATE_MASK
             self.dimmed = bool(int(flags) & RL_FLAG_DIMMED)
+            if not self.flags & RL_FLAG_ARM_ON_SYNC:
+                self.armed_look = None  # the node has missed it
         self.configByte = int(configByte) & 0xFF if configByte is not None else self.configByte
         self.effectId = int(effectId) & 0xFF if effectId is not None else self.effectId
         self.brightness = int(brightness) & 0xFF if brightness is not None else self.brightness
